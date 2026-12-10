@@ -390,16 +390,17 @@ IND_RSI_LEVEL = float(os.getenv("IND_RSI_LEVEL", "13"))       # SHORT: RSI < 13 
 IND_VWAP_K = float(os.getenv("IND_VWAP_K", "2.5"))
 # Velas del RSI/VWAP: se piden por REST a otros exchanges, en este orden (el primero que tenga el
 # par); Binance solo como último recurso, para no gastar su REST (solo el ratio lo usa).
-# SOLO mercados de FUTUROS perpetuos USDT: Bybit linear, KuCoin futuros, MEXC contratos y Binance USDⓈ-M.
-# (Coinbase se quitó: es spot.)
+# Bybit linear, KuCoin futuros, MEXC contratos y Binance USDⓈ-M son FUTUROS; Coinbase es SPOT (solo
+# para el TP RSI/VWAP: la señal de apertura del historial nunca lo usa).
 FUTURES_EXCHANGES = ("bybit", "kucoin", "mexc", "binance")
-IND_EXCHANGES = [x.strip().lower() for x in os.getenv("IND_EXCHANGES", "bybit,kucoin,mexc,binance").split(",")
-                 if x.strip().lower() in FUTURES_EXCHANGES] or ["binance"]
+IND_EXCHANGES = [x.strip().lower() for x in os.getenv("IND_EXCHANGES", "bybit,kucoin,coinbase,mexc,binance").split(",")
+                 if x.strip().lower() in ("bybit", "kucoin", "coinbase", "mexc", "binance")] or ["binance"]
 ALT_URLS = {"bybit": os.getenv("BYBIT_URL", "https://api.bybit.com").rstrip("/"),
             "kucoin": os.getenv("KUCOIN_URL", "https://api-futures.kucoin.com").rstrip("/"),
+            "coinbase": os.getenv("COINBASE_URL", "https://api.exchange.coinbase.com").rstrip("/"),
             "mexc": os.getenv("MEXC_URL", "https://contract.mexc.com").rstrip("/")}
-ALT_MAX_ROWS = {"bybit": 1000, "kucoin": 500, "mexc": 1000}     # velas por petición
-EX_LABEL = {"bybit": "Bybit", "kucoin": "KuCoin", "mexc": "MEXC", "binance": "Binance"}
+ALT_MAX_ROWS = {"bybit": 1000, "kucoin": 500, "coinbase": 290, "mexc": 1000}     # velas por petición
+EX_LABEL = {"bybit": "Bybit", "kucoin": "KuCoin", "coinbase": "Coinbase", "mexc": "MEXC", "binance": "Binance"}
 # Señal de apertura en el historial: al abrir se guarda la variación del precio (5 m, 1 h, 4 h) y el RSI 1m
 # con UNA petición de velas 1m de futuros (Binance USDⓈ-M; si su REST está vetado, otro exchange de futuros).
 # Una sola por par aunque abran varios bots a la vez. Peso 2 (<500 velas), ~10 KB con gzip.
@@ -3815,8 +3816,8 @@ class KlineBot:
         except Exception as exc:
             errors.append(f"Binance: {exc}")
         for ex in IND_EXCHANGES:
-            if ex == "binance":
-                continue
+            if ex == "binance" or ex not in FUTURES_EXCHANGES:
+                continue                                # Coinbase es spot: aquí nunca
             try:
                 return self._alt_klines(ex, sym, n), f"{EX_LABEL[ex]} futuros"
             except Exception as exc:
@@ -3869,7 +3870,7 @@ class KlineBot:
             self.log(f"[señal] {sym} #{tid}: 5m {fmt(st_.get('senal_pct_5m'))} · 1h {fmt(st_.get('senal_pct_1h'))} · "
                      f"4h {fmt(st_.get('senal_pct_4h'))} · RSI {st_.get('senal_rsi') if st_.get('senal_rsi') is not None else '—'} ({src})")
 
-    # ── Velas de otros exchanges (Bybit linear, KuCoin futuros, MEXC futuros) ──
+    # ── Velas de otros exchanges (Bybit, KuCoin futuros, Coinbase, MEXC futuros) ──
 
     @staticmethod
     def _alt_candidates(ex: str, sym: str) -> List[str]:
@@ -3887,7 +3888,7 @@ class KlineBot:
             return [("XBT" if b == "BTC" else b) + "USDTM" for b in bases]
         if ex == "mexc":
             return [b + "_USDT" for b in bases]
-        raise LookupError(f"{ex}: no es un exchange de futuros")
+        return [f"{b}-USD" for b in bases] + [f"{b}-USDT" for b in bases]
 
     def _alt_http(self, url: str, timeout: float = 10.0):
         """GET a otro exchange por la IP directa (las proxies son solo para Binance)."""
@@ -3930,7 +3931,13 @@ class KlineBot:
                 out.append((int(ts) * 1000, float(c["open"][i]), float(c["high"][i]), float(c["low"][i]),
                             float(c["close"][i]), float(c["vol"][i])))
         else:
-            raise LookupError(f"{ex}: no es un exchange de futuros")
+            iso = lambda ms: datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            q = urlencode({"granularity": 60, "start": iso(start_ms), "end": iso(end_ms)})
+            d = self._alt_http(f"{base}/products/{symx}/candles?{q}")
+            if not isinstance(d, list):
+                raise LookupError(f"{(d or {}).get('message') if isinstance(d, dict) else d}")
+            for r in d:                                               # [inicio s, low, high, open, close, vol]
+                out.append((int(r[0]) * 1000, float(r[3]), float(r[2]), float(r[1]), float(r[4]), float(r[5])))
         return [[t, o, h, lo, c, v, t + 59_999] for t, o, h, lo, c, v in sorted(out) if start_ms <= t <= end_ms]
 
     def _alt_symbol(self, ex: str, sym: str) -> str:
@@ -3954,7 +3961,7 @@ class KlineBot:
 
     def _alt_klines(self, ex: str, sym: str, n: int) -> list:
         """Las últimas `n` velas 1m (incluida la en curso) de otro exchange, en tantas peticiones
-        como pida su máximo por petición (Bybit 1000, KuCoin 500, MEXC 1000)."""
+        como pida su máximo por petición (Bybit 1000, KuCoin 500, Coinbase 290, MEXC 1000)."""
         symx = self._alt_symbol(ex, sym)
         now_min = int(time.time() * 1000) // 60_000 * 60_000
         t, rows = now_min - (n - 1) * 60_000, {}
@@ -4042,7 +4049,7 @@ class KlineBot:
         if ind is None or t <= ind.last_open or self._ind_src.get(sym, "binance") != src:
             return
         if src != "binance" and t - ind.last_open <= 15 * 60_000:
-            # Minutos sin operaciones que el exchange no publica: se rellenan planos (sin volumen).
+            # Coinbase no publica minutos sin operaciones: se rellenan planos (sin volumen).
             for gap in range(ind.last_open + 60_000, t, 60_000):
                 ind.add(gap, ind.close, ind.close, ind.close, 0.0)
         if t > ind.last_open + 60_000:                 # faltan velas (reconexión): se recarga por REST

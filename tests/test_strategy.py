@@ -611,40 +611,45 @@ def _respuestas(ex, now_ms, start, end):
         return {"retCode": 0, "result": {"list": [[str(t), "1", "1.01", "0.99", "1", "10", "10"] for t in reversed(ts)]}}
     if ex == "kucoin":
         return {"code": "200000", "data": [[t, 1, 1.01, 0.99, 1, 10] for t in ts]}
-    secs = [t // 1000 for t in ts]                           # MEXC futuros: columnas, tiempo en segundos
-    return {"success": True, "data": {"time": secs, "open": [1] * len(ts), "high": [1.01] * len(ts),
-                                      "low": [0.99] * len(ts), "close": [1] * len(ts), "vol": [10] * len(ts)}}
+    return [[t // 1000, 0.99, 1.01, 1, 1, 10] for t in reversed(ts)]
 
 
 def test_velas_de_otros_exchanges_en_orden_y_binance_al_final(tmp_path, monkeypatch):
+    from urllib.parse import urlsplit, parse_qs
+    from datetime import datetime
     bot = _bot_sin_red(tmp_path, monkeypatch)
     rest_binance = []
     bot._rest_get = lambda *a, **k: rest_binance.append(a) or []
     pedidos = []
-    tiene = {"bybit": False, "kucoin": False, "mexc": True}
-    assert "coinbase" not in st.ALT_URLS and st.IND_EXCHANGES == ["bybit", "kucoin", "mexc", "binance"]
+    tiene = {"bybit": False, "kucoin": False, "coinbase": True, "mexc": False}
 
     def http(url, timeout=10.0):
-        from urllib.parse import urlsplit, parse_qs
-        q = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+        u = urlsplit(url)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
         ex = next(k for k, b in st.ALT_URLS.items() if url.startswith(b))
         pedidos.append(ex)
         if not tiene[ex]:
             raise LookupError("HTTP 404")
-        return _respuestas(ex, int(time.time() * 1000), int(q["start"]) * 1000, int(q["end"]) * 1000)
+        if ex == "coinbase":
+            assert u.path == "/products/A-USD/candles" and q["granularity"] == "60"
+            iso = lambda x: int(datetime.strptime(x, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=st.timezone.utc).timestamp() * 1000)
+            start, end = iso(q["start"]), iso(q["end"])
+            assert (end - start) // 60_000 + 1 <= 300
+        return _respuestas(ex, int(time.time() * 1000), start, end)
     bot._alt_http = http
     rows, ex = bot._fetch_seed_klines("AUSDT")
     n = st.klines_needed(int(time.time() * 1000), 14)
-    assert ex == "mexc" and not rest_binance                 # Binance no se toca si otro tiene el par
+    assert ex == "coinbase" and not rest_binance             # Binance no se toca si otro tiene el par
     assert len(rows) == n and rows[0][0] < rows[-1][0]
     assert pedidos[:2] == ["bybit", "kucoin"]                  # Bybit y KuCoin no lo tienen (un intento cada uno)
+    assert pedidos.count("coinbase") == 1 + -(-n // 290)       # prueba del nombre + páginas de 290
     # Ninguno lo tiene: Binance (REST) como último recurso.
-    tiene["mexc"] = False
+    tiene["coinbase"] = False
     bot._alt_missing.clear(); bot._alt_sym.clear()
     pedidos.clear()
     bot._rest_get = lambda *a, **k: rest_binance.append(a) or [[0, 1, 1, 1, 1, 1, 59_999]]
     rows, ex = bot._fetch_seed_klines("AUSDT")
-    assert pedidos[-1] == "mexc"                             # MEXC justo antes de Binance
+    assert pedidos.index("mexc") > pedidos.index("coinbase")  # MEXC justo antes de Binance
     assert ex == "binance" and len(rest_binance) == -(-n // 499)
 
 
@@ -717,13 +722,13 @@ def test_velas_de_otro_exchange_no_se_mezclan_y_rellenan_minutos_sin_operaciones
     _abierta_ratio(bot, st.ENGINE_RATIO_TP, 51)
     bot.set_ind_config(enabled={st.ENGINE_RATIO_TP: True})
     rows = [[i * 60_000, 1, 1, 1, 1, 1, i * 60_000 + 59_999] for i in range(1, 40)]
-    bot._ind_seeded("AUSDT", rows, "mexc")
+    bot._ind_seeded("AUSDT", rows, "coinbase")
     ind = bot._ind["AUSDT"]
     bot._ind_candle("AUSDT", 40 * 60_000, 1, 1, 1, 1)                  # del WS de Binance: se ignora
     assert ind.last_open == 39 * 60_000
-    bot._ind_candle("AUSDT", 42 * 60_000, 1.2, 1.1, 1.15, 3, "mexc")  # sin velas en 40 y 41
+    bot._ind_candle("AUSDT", 42 * 60_000, 1.2, 1.1, 1.15, 3, "coinbase")  # sin velas en 40 y 41
     assert ind.last_open == 42 * 60_000 and ind.count == 42 and "AUSDT" in bot._ind
-    assert bot.ind_snapshot()["symbols"]["AUSDT"]["src"] == "mexc"
+    assert bot.ind_snapshot()["symbols"]["AUSDT"]["src"] == "coinbase"
 
 
 def test_el_tp_con_las_aperturas_se_enciende_y_apaga(tmp_path, monkeypatch):
