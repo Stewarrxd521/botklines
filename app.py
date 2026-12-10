@@ -34,10 +34,12 @@ Los dos bots
 Bots de ratio de top traders (tres bots con la MISMA entrada y salidas distintas)
   "ratio"      → TP y SL por precio + TP por ratio (configurables en caliente).
   "ratio_tp"   → sin TP/SL de precio: sale SOLO cuando el ratio recupera el % que se movió.
+  "ratio_nv"   → TP/SL propios: unos para las NORMALES y otros para las INVERTIDAS (sin intercambio).
+  "ratio_dir"  → TP/SL propios por (NORMAL|INVERTIDA) × (LONG|SHORT de la posición abierta).
   "ratio_rev"  → TP/SL propios + TRADE DE VENGANZA: cuando una de sus operaciones cierra en
                  pérdida (por SL, TP por ratio, cierre manual…), abre otra en el mismo par con
-                 el notional cerrado × REVENGE_MULT para recuperarla. TP = REVENGE_RECOVER_PCT %
-                 de la pérdida y SL = REVENGE_SL_PCT % de (pérdida × mult), ambos en USD netos.
+                 el notional cerrado × REVENGE_MULT para recuperarla. TP y SL en USD netos:
+                 cada uno configurable como porcentaje de la pérdida (SL × mult) o USDT fijos.
                  La venganza no encadena otra venganza, y no se dispara con el objetivo global
                  ni con «Cerrar todas».
   • Vigila SOLO los perpetuos con variación 24 h ≥ +RATIO_WATCH_MIN_PCT (20 %). El 24 h se
@@ -96,7 +98,7 @@ from urllib.parse import urlencode, urlsplit
 from collections import deque
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
-from math import ceil
+from math import ceil, isfinite
 from typing import Deque, Dict, List, Optional, Tuple
 
 from flask import Flask, jsonify, make_response, request
@@ -205,13 +207,19 @@ RATIO_WATCH_MAX     = int(os.getenv("RATIO_WATCH_MAX", "100"))        # tope de 
 RATIO_CONCURRENCY   = max(1, int(os.getenv("RATIO_CONCURRENCY", "4")))
 # Salidas por precio del bot de ratio (0 = apagado). Editables en caliente desde la web.
 RATIO_TP_PCT        = float(os.getenv("RATIO_TP_PCT", "10"))           # take profit: +10 % a favor
-RATIO_SL_PCT        = abs(float(os.getenv("RATIO_SL_PCT", "4.8")))     # stop loss: -4,8 % en contra
+RATIO_SL_PCT        = abs(float(os.getenv("RATIO_SL_PCT", "5")))       # stop loss: -5 % en contra
 RATIO_EXIT_BY_RATIO = os.getenv("RATIO_EXIT_BY_RATIO", "true").lower() in ("1", "true", "yes")
 # Trade de venganza (bot "ratio + venganza"): tras cerrar en pérdida abre otra operación para recuperarla.
 REVENGE_ENABLED     = os.getenv("REVENGE_ENABLED", "true").lower() in ("1", "true", "yes")
-REVENGE_MULT        = float(os.getenv("REVENGE_MULT", "11"))          # notional = notional cerrado × N
-REVENGE_RECOVER_PCT = float(os.getenv("REVENGE_RECOVER_PCT", "64"))   # TP = este % de la pérdida (USD)
+REVENGE_MULT        = float(os.getenv("REVENGE_MULT", "16"))          # notional = notional cerrado × N
+REVENGE_RECOVER_PCT = float(os.getenv("REVENGE_RECOVER_PCT", "100"))  # TP = este % de la pérdida (USD)
 REVENGE_SL_PCT      = float(os.getenv("REVENGE_SL_PCT", "150"))       # SL = este % de (pérdida × N) en USD
+# Modos independientes: pct conserva la fórmula original; usdt usa un importe fijo neto.
+REVENGE_TP_MODE     = os.getenv("REVENGE_TP_MODE", "pct").strip().lower()
+REVENGE_SL_MODE     = os.getenv("REVENGE_SL_MODE", "pct").strip().lower()
+REVENGE_TP_USDT     = float(os.getenv("REVENGE_TP_USDT", "6"))
+REVENGE_SL_USDT     = float(os.getenv("REVENGE_SL_USDT", "6"))
+REVENGE_USDT_MAX    = 100000.0
 REVENGE_DIR         = os.getenv("REVENGE_DIR", "opposite")            # opposite | same (respecto a la perdedora)
 REVENGE_SKIP_REASONS = ("OBJETIVO", "CERRAR_TODAS")                   # cierres que no disparan venganza
 # Filtro por zonas de ratio_entry (bots "ratio" y "ratio_rev", cada uno con su copia editable en la web):
@@ -222,7 +230,8 @@ RATIO_ZONE_INVERT_MAX = float(os.getenv("RATIO_ZONE_INVERT_MAX", "1.3"))
 RATIO_ZONE_NORMAL_MAX = float(os.getenv("RATIO_ZONE_NORMAL_MAX", "2.0"))
 RATIO_ZONE_HIGH_MODE  = os.getenv("RATIO_ZONE_HIGH_MODE", "normal")      # normal | no_operar
 RATIO_ZONE_TP_RATIO_INV = os.getenv("RATIO_ZONE_TP_RATIO_INV", "true").lower() in ("1", "true", "yes")
-ZONE_ENGINES = ("ratio", "ratio_rev")                                     # bots con el filtro de zonas
+ZONE_ENGINES = ("ratio", "ratio_rev", "ratio_nv", "ratio_dir")            # bots con el filtro de zonas
+ZONE_INVERT_BY_ENGINE = {"ratio": 1.31, "ratio_nv": 1.31, "ratio_dir": 1.31}  # límite INVERTIR por defecto (ratio_rev: 1.3)
 ZONE_INVERT, ZONE_NORMAL, ZONE_HIGH = "INVERTIR", "NORMAL", "ALTA"
 ZONE_HIGH_MODES = ("normal", "no_operar")
 # Salida por ratio de una invertida: se cierra cuando la ORIGINAL habría cerrado por TP por ratio (puede ser
@@ -237,7 +246,7 @@ REV_STOP_LIMIT_PCT = abs(float(os.getenv("REV_STOP_LIMIT_PCT", "0.1")))
 TP_EXCHANGE_GRACE_S = max(0.0, float(os.getenv("TP_EXCHANGE_GRACE_S", "3")))
 
 # Bot de funding alto: abre en el lado que COBRA el funding justo antes del cobro y cierra justo después.
-FUNDING_ENABLED       = os.getenv("FUNDING_ENABLED", "true").lower() in ("1", "true", "yes")
+FUNDING_ENABLED       = os.getenv("FUNDING_ENABLED", "false").lower() in ("1", "true", "yes")
 FUNDING_MIN_PCT       = abs(float(os.getenv("FUNDING_MIN_PCT", "0.3")))    # |funding| mínimo para entrar (%)
 FUNDING_NOTIONAL      = float(os.getenv("FUNDING_NOTIONAL", "20"))         # USDT por entrada
 FUNDING_OPEN_BEFORE_S = float(os.getenv("FUNDING_OPEN_BEFORE_S", "2"))     # abre N s antes del cobro
@@ -348,7 +357,7 @@ KLINE_HISTORY  = max(2, int(os.getenv("KLINE_HISTORY", "2")))           # últim
 KLINE_DTYPE    = os.getenv("KLINE_DTYPE", "float64")
 
 # ── Executor externo ──────────────────────────────────────────────────────────
-EXECUTOR_URL    = os.getenv("EXECUTOR_URL", "https://executor-5lu0.onrender.com")
+EXECUTOR_URL    = os.getenv("EXECUTOR_URL", "https://executor-1-mjlp.onrender.com")
 EXECUTOR_SECRET = os.getenv("EXECUTOR_SECRET", "clave-secreta-aleatoria")
 # Si se define, los POST de la web (cambiar executor, cerrar) exigen este token.
 ADMIN_TOKEN     = os.getenv("ADMIN_TOKEN", "").strip()
@@ -380,7 +389,7 @@ PRICE_STREAM_ENV = os.getenv("WS_SYMBOL_STREAM", "").strip()
 # El TP de cada apertura viaja en la señal ("tp") y el executor lo pone en Binance con la
 # cantidad de esa posición: un TP por trade_id aunque varios bots compartan par (_open_tp).
 SEND_TP = os.getenv("SEND_TP", "true").lower() in ("1", "true", "yes")
-WATCH_LIVE_PRICE = os.getenv("WATCH_LIVE_PRICE", "true").lower() in ("1", "true", "yes")
+WATCH_LIVE_PRICE = os.getenv("WATCH_LIVE_PRICE", "false").lower() in ("1", "true", "yes")
 # Demora mínima (s) entre la apertura y un cierre por precio, ratio o indicador (editable en la web):
 # evita cerrar en el mismo tick de la apertura (las de 0 s salían con el precio del disparo, no el real).
 MIN_HOLD_S = max(0.0, float(os.getenv("MIN_HOLD_S", "2")))
@@ -388,6 +397,7 @@ MIN_HOLD_S = max(0.0, float(os.getenv("MIN_HOLD_S", "2")))
 IND_RSI_PERIOD = int(os.getenv("IND_RSI_PERIOD", "14"))
 IND_RSI_LEVEL = float(os.getenv("IND_RSI_LEVEL", "13"))       # SHORT: RSI < 13 · LONG: RSI > 87
 IND_VWAP_K = float(os.getenv("IND_VWAP_K", "2.5"))
+IND_DEFAULT_ON = {"ratio": True, "ratio_tp": False, "ratio_rev": True, "ratio_nv": True, "ratio_dir": True}
 # Velas del RSI/VWAP: se piden por REST a otros exchanges, en este orden (el primero que tenga el
 # par); Binance solo como último recurso, para no gastar su REST (solo el ratio lo usa).
 # Bybit linear, KuCoin futuros, MEXC contratos y Binance USDⓈ-M son FUTUROS; Coinbase es SPOT (solo
@@ -522,6 +532,33 @@ def entry_direction(open_: float, close: float, threshold_pct: float,
     return SHORT if d == LONG else LONG
 
 
+def revenge_amounts(cfg: dict, loss: float) -> Tuple[float, float]:
+    """Objetivos netos en USDT: cada salida selecciona su propia unidad."""
+    tp = cfg["rev_tp_usdt"] if cfg["rev_tp_mode"] == "usdt" else loss * cfg["rev_recover_pct"] / 100.0
+    sl = cfg["rev_sl_usdt"] if cfg["rev_sl_mode"] == "usdt" else loss * cfg["rev_mult"] * cfg["rev_sl_pct"] / 100.0
+    return tp, sl
+
+
+def revenge_exit_prices(side: str, entry: float, qty: float, tp: float, sl: float,
+                        fee_pct: float) -> Tuple[float, float]:
+    """Resuelve PnL neto = +TP o -SL con comisión sobre entrada Y salida."""
+    f = fee_pct / 100.0
+    if (side not in (LONG, SHORT) or not all(isfinite(x) for x in (entry, qty, tp, sl, f))
+            or min(entry, qty, tp, sl) <= 0 or not 0 <= f < 1):
+        raise ValueError("datos de venganza inválidos")
+    if side == LONG:
+        tp_px = (entry * (1 + f) + tp / qty) / (1 - f)
+        sl_px = (entry * (1 + f) - sl / qty) / (1 - f)
+        valid = 0 < sl_px < entry < tp_px
+    else:
+        tp_px = (entry * (1 - f) - tp / qty) / (1 + f)
+        sl_px = (entry * (1 - f) + sl / qty) / (1 + f)
+        valid = 0 < tp_px < entry < sl_px
+    if not valid or not all(isfinite(x) for x in (tp_px, sl_px)):
+        raise ValueError("TP/SL de venganza inalcanzable con este notional y comisiones")
+    return tp_px, sl_px
+
+
 def favorable_move_pct(price: float, entry: float, direction: str) -> float:
     """Cuánto se movió el precio a favor de la posición, en % de la entrada."""
     if entry <= 0 or price <= 0:
@@ -602,9 +639,10 @@ def zone_plan(side: str, ratio_entry: float, tp_pct: float, sl_pct: float, cfg: 
     return {"zona": zona, "direction": side, "tp_pct": tp_pct, "sl_pct": sl_pct, "inverted": False}
 
 
-def load_zone_cfg(raw) -> dict:
+def load_zone_cfg(raw, invert_default: Optional[float] = None) -> dict:
     """Filtro de zonas de un bot desde los ajustes guardados (valores inválidos → por defecto)."""
     raw = raw if isinstance(raw, dict) else {}
+    inv_default = invert_default or RATIO_ZONE_INVERT_MAX
 
     def num(key, default):
         try:
@@ -613,14 +651,59 @@ def load_zone_cfg(raw) -> dict:
         except (TypeError, ValueError):
             return default
     cfg = {"filtro_ratio_activo": bool(raw.get("filtro_ratio_activo", RATIO_ZONE_FILTER)),
-           "limite_invertir": num("limite_invertir", RATIO_ZONE_INVERT_MAX),
+           "limite_invertir": num("limite_invertir", inv_default),
            "limite_normal": num("limite_normal", RATIO_ZONE_NORMAL_MAX),
            "zona_alta_modo": raw.get("zona_alta_modo") if raw.get("zona_alta_modo") in ZONE_HIGH_MODES else
                              (RATIO_ZONE_HIGH_MODE if RATIO_ZONE_HIGH_MODE in ZONE_HIGH_MODES else "normal"),
            "tp_ratio_en_invertidas": bool(raw.get("tp_ratio_en_invertidas", RATIO_ZONE_TP_RATIO_INV))}
     if cfg["limite_invertir"] >= cfg["limite_normal"]:
-        cfg["limite_invertir"], cfg["limite_normal"] = RATIO_ZONE_INVERT_MAX, RATIO_ZONE_NORMAL_MAX
+        cfg["limite_invertir"], cfg["limite_normal"] = inv_default, RATIO_ZONE_NORMAL_MAX
     return cfg
+
+
+# ── Bots ratio_nv y ratio_dir: TP/SL propios según la posición sea NORMAL o INVERTIDA ───────────────
+# ratio_nv : un TP/SL para las normales y otro para las invertidas (iguales en LONG y SHORT).
+# ratio_dir: un TP/SL para cada combinación (modo, dirección REAL de la posición abierta).
+NV_KEYS = ("tp_normal", "sl_normal", "tp_invertido", "sl_invertido")
+NV_DEFAULTS = {"tp_normal": 10.0, "sl_normal": 2.7, "tp_invertido": 4.9, "sl_invertido": 6.9}
+DIR_KEYS = ("NORMAL_LONG", "NORMAL_SHORT", "INVERTIDA_LONG", "INVERTIDA_SHORT")
+DIR_DEFAULTS = {"NORMAL_LONG":     {"tp": 10.0, "sl": 2.7},
+                "NORMAL_SHORT":    {"tp": 10.0, "sl": 2.9},
+                "INVERTIDA_LONG":  {"tp": 4.9,  "sl": 4.1},
+                "INVERTIDA_SHORT": {"tp": 4.9,  "sl": 8.0}}
+
+
+def _pct_or(v, default: float, hi: float = 1000.0) -> float:
+    """% de TP/SL válido (0 = apagado; el signo da igual) o el valor por defecto."""
+    try:
+        v = abs(float(v))
+    except (TypeError, ValueError):
+        return default
+    return v if v <= hi else default
+
+
+def load_nv_cfg(raw) -> dict:
+    """Ajustes de ratio_nv desde lo guardado (valores inválidos → por defecto)."""
+    raw = raw if isinstance(raw, dict) else {}
+    cfg = {k: _pct_or(raw.get(k), NV_DEFAULTS[k]) for k in NV_KEYS}
+    for k in ("sl_normal", "sl_invertido"):
+        if cfg[k] >= 100:
+            cfg[k] = NV_DEFAULTS[k]
+    cfg["ratio_exit"] = bool(raw.get("ratio_exit", RATIO_EXIT_BY_RATIO))
+    return cfg
+
+
+def load_dir_cfg(raw) -> dict:
+    """Ajustes de ratio_dir desde lo guardado: {"tp_sl": {"NORMAL_LONG": {"tp", "sl"}, ...}, "ratio_exit"}."""
+    raw = raw if isinstance(raw, dict) else {}
+    table = raw.get("tp_sl") if isinstance(raw.get("tp_sl"), dict) else {}
+    out = {}
+    for key in DIR_KEYS:
+        row = table.get(key) if isinstance(table.get(key), dict) else {}
+        d = DIR_DEFAULTS[key]
+        tp, sl = _pct_or(row.get("tp"), d["tp"]), _pct_or(row.get("sl"), d["sl"])
+        out[key] = {"tp": tp, "sl": sl if sl < 100 else d["sl"]}
+    return {"tp_sl": out, "ratio_exit": bool(raw.get("ratio_exit", RATIO_EXIT_BY_RATIO))}
 
 
 def funding_side(rate: float) -> Optional[str]:
@@ -1110,6 +1193,8 @@ class Position:
     rev_stop_qty:  float = 0.0
     rev_stop_tp:   float = 0.0      # TP y SL de la venganza (precio)
     rev_stop_sl:   float = 0.0
+    rev_stop_tp_usd: float = 0.0    # objetivos de la orden preprogramada, persistidos
+    rev_stop_sl_usd: float = 0.0
     signal_price:  float = 0.0      # precio de la señal (entry_price es el precio en vivo)
     entry_src:     str = ""         # de dónde salió entry_price: precio en vivo | señal | executor
     tp_rejects:    int = 0          # cierres por TP cancelados porque el PnL neto salía negativo
@@ -1147,18 +1232,23 @@ ENGINE_LIVE  = "live"
 ENGINE_RATIO = "ratio"
 ENGINE_RATIO_TP = "ratio_tp"       # mismas entradas; sale SOLO por el TP del ratio (sin TP/SL de precio)
 ENGINE_RATIO_REV = "ratio_rev"     # mismas entradas; TP/SL propios + trade de venganza tras una pérdida
-RATIO_ENGINES = (ENGINE_RATIO, ENGINE_RATIO_TP, ENGINE_RATIO_REV)
+ENGINE_RATIO_NV = "ratio_nv"       # mismas entradas; TP/SL distintos en NORMAL e INVERTIDA
+ENGINE_RATIO_DIR = "ratio_dir"     # mismas entradas; TP/SL por (NORMAL|INVERTIDA) × (LONG|SHORT)
+RATIO_ENGINES = (ENGINE_RATIO, ENGINE_RATIO_TP, ENGINE_RATIO_REV, ENGINE_RATIO_NV, ENGINE_RATIO_DIR)
 ENGINE_FUNDING = "funding"         # cobra funding alto: entra justo antes del cobro y sale justo después
 KLINE_ENGINES = (ENGINE_CLOSE, ENGINE_LIVE)
 ENGINE_LABELS = {ENGINE_CLOSE: "Bot al cierre", ENGINE_LIVE: "Bot en vivo",
                  ENGINE_RATIO: "Bot ratio TP/SL", ENGINE_RATIO_TP: "Bot ratio solo TP ratio",
-                 ENGINE_RATIO_REV: "Bot ratio + venganza", ENGINE_FUNDING: "Bot funding alto"}
+                 ENGINE_RATIO_REV: "Bot ratio + venganza", ENGINE_FUNDING: "Bot funding alto",
+                 ENGINE_RATIO_NV: "Bot ratio normal/invertido", ENGINE_RATIO_DIR: "Bot ratio por dirección"}
 _RATIO_ENTRY_HINT = ("SHORT cuando el ratio de los top traders CAE en un ganador (24 h ≥ +X %); LONG cuando SUBE en "
                      "un perdedor (24 h ≤ −X %)")
 ENGINE_HINTS = {
     ENGINE_RATIO: _RATIO_ENTRY_HINT + ". Sale por TP/SL de precio o cuando el ratio recupera el % que se movió",
     ENGINE_RATIO_TP: _RATIO_ENTRY_HINT + ". Sale SOLO cuando el ratio recupera el % que se movió (sin TP/SL de precio)",
     ENGINE_RATIO_REV: _RATIO_ENTRY_HINT + ". TP/SL propios; si cierra en pérdida abre un trade de venganza para recuperarla",
+    ENGINE_RATIO_NV: _RATIO_ENTRY_HINT + ". TP/SL propios para las NORMALES y otros para las INVERTIDAS (sin intercambio)",
+    ENGINE_RATIO_DIR: _RATIO_ENTRY_HINT + ". TP/SL propios por modo (normal/invertida) y dirección (LONG/SHORT)",
     ENGINE_CLOSE: "entra cuando la vela 1m CIERRA con cuerpo ≥ umbral",
     ENGINE_LIVE:  "entra en cuanto la vela 1m EN CURSO supera el umbral, sin esperar al cierre",
     ENGINE_FUNDING: ("con funding ≥ ±X % abre en el lado que cobra (SHORT si es positivo, LONG si es negativo) "
@@ -1439,7 +1529,8 @@ class KlineBot:
         self.live = self.engines[ENGINE_LIVE]
         # Bot de ratio: SHORT y LONG activos por defecto (RATIO_LONG_DEFAULT=false bloquea el LONG).
         for name in RATIO_ENGINES:
-            self.engines[name] = Engine(name, saved.get(name) or {"block_long": not RATIO_LONG_DEFAULT}, 1.0, 1.0)
+            self.engines[name] = Engine(name, saved.get(name) or {"block_long": not RATIO_LONG_DEFAULT,
+                                                                  "paused": name == ENGINE_RATIO_TP}, 1.0, 1.0)
         rs = settings.get("ratio") if isinstance(settings.get("ratio"), dict) else {}
 
         def _pos(v, d):
@@ -1463,19 +1554,34 @@ class KlineBot:
             self.ratio_cfg["drop_min_pct"], self.ratio_cfg["drop_max_pct"] = RATIO_DROP_MIN_PCT, RATIO_DROP_MAX_PCT
         # Bot ratio + venganza: su salida (TP/SL/ratio) y la venganza; la entrada es la común (ratio_cfg).
         rv = settings.get("ratio_rev") if isinstance(settings.get("ratio_rev"), dict) else {}
+        def _rev_mode(v, default):
+            return v if v in ("pct", "usdt") else (default if default in ("pct", "usdt") else "pct")
+
+        def _rev_amount(v, default, maximum):
+            d = default if isfinite(default) and 0 < default <= maximum else min(6.0, maximum)
+            val = _pos(v, d)
+            return val if isfinite(val) and 0 < val <= maximum else d
+
         self.rev_cfg = {"tp_pct":          _nonneg(rv.get("tp_pct"), RATIO_TP_PCT),
                         "sl_pct":          _nonneg(rv.get("sl_pct"), RATIO_SL_PCT),
                         "ratio_exit":      bool(rv.get("ratio_exit", RATIO_EXIT_BY_RATIO)),
                         "revenge":         bool(rv.get("revenge", REVENGE_ENABLED)),
                         "rev_mult":        _pos(rv.get("rev_mult"), REVENGE_MULT),
-                        "rev_recover_pct": _pos(rv.get("rev_recover_pct"), REVENGE_RECOVER_PCT),
-                        "rev_sl_pct":      _pos(rv.get("rev_sl_pct"), REVENGE_SL_PCT),
+                        "rev_recover_pct": _rev_amount(rv.get("rev_recover_pct"), REVENGE_RECOVER_PCT, 100000),
+                        "rev_sl_pct":      _rev_amount(rv.get("rev_sl_pct"), REVENGE_SL_PCT, 1000),
+                        "rev_tp_mode":     _rev_mode(rv.get("rev_tp_mode"), REVENGE_TP_MODE),
+                        "rev_sl_mode":     _rev_mode(rv.get("rev_sl_mode"), REVENGE_SL_MODE),
+                        "rev_tp_usdt":     _rev_amount(rv.get("rev_tp_usdt"), REVENGE_TP_USDT, REVENGE_USDT_MAX),
+                        "rev_sl_usdt":     _rev_amount(rv.get("rev_sl_usdt"), REVENGE_SL_USDT, REVENGE_USDT_MAX),
                         "rev_dir":         rv.get("rev_dir") if rv.get("rev_dir") in ("opposite", "same") else
                                            (REVENGE_DIR if REVENGE_DIR in ("opposite", "same") else "opposite")}
         self.revenge_count = 0
+        # Bots ratio_nv y ratio_dir: su TP/SL por modo (normal/invertida) y por dirección.
+        self.nv_cfg = load_nv_cfg(settings.get("ratio_nv"))
+        self.dir_cfg = load_dir_cfg(settings.get("ratio_dir"))
         # Filtro por zonas de ratio_entry: uno por bot (ratio y ratio_rev), editable en caliente.
         zs = settings.get("ratio_zones") if isinstance(settings.get("ratio_zones"), dict) else {}
-        self.zone_cfg = {n: load_zone_cfg(zs.get(n)) for n in ZONE_ENGINES}
+        self.zone_cfg = {n: load_zone_cfg(zs.get(n), ZONE_INVERT_BY_ENGINE.get(n)) for n in ZONE_ENGINES}
         # Bot de funding alto: su motor y sus parámetros (editables en caliente desde la web).
         self.engines[ENGINE_FUNDING] = Engine(ENGINE_FUNDING, saved.get(ENGINE_FUNDING)
                                               or {"paused": not FUNDING_ENABLED}, 1.0, 1.0)
@@ -1568,7 +1674,7 @@ class KlineBot:
         self.klines_enabled = bool(settings.get("klines_enabled", KLINE_BOTS_ENABLED))
         # Ahorro de datos (web): precio en vivo de los vigilados y precio rápido de las abiertas.
         self.watch_live = bool(settings.get("watch_live_price", WATCH_LIVE_PRICE))
-        self.fast_prices = bool(settings.get("fast_prices", True))
+        self.fast_prices = bool(settings.get("fast_prices", False))
         # Mandar el TP con cada apertura (el executor lo pone en Binance). Todos los bots.
         self.send_tp = bool(settings.get("send_tp", SEND_TP))
         try:
@@ -1698,6 +1804,7 @@ class KlineBot:
                 "inverted": self.inverted, "fee_pct": self.fee_pct,
                 "profit_target_usd": self.profit_target_usd, "max_open": self.max_open,
                 "executor_paused": self.executor_paused, "ratio": self.ratio_cfg, "ratio_rev": self.rev_cfg,
+                "ratio_nv": self.nv_cfg, "ratio_dir": self.dir_cfg,
                 "ratio_zones": self.zone_cfg,
                 "klines_enabled": self.klines_enabled, "watch_live_price": self.watch_live,
                 "fast_prices": self.fast_prices, "min_hold_s": self.min_hold_s, "indicators": self.ind_cfg,
@@ -1996,6 +2103,8 @@ class KlineBot:
                  f"{' · TP por ratio (recupera el % que se movió)' if rc['ratio_exit'] else ''}")
         self.log(f"{ENGINE_LABELS[ENGINE_RATIO_TP]} | sale solo por el TP del ratio")
         self.log(f"{ENGINE_LABELS[ENGINE_RATIO_REV]} | {self._rev_desc()}")
+        self.log(f"{ENGINE_LABELS[ENGINE_RATIO_NV]} | {self._nv_desc()}")
+        self.log(f"{ENGINE_LABELS[ENGINE_RATIO_DIR]} | {self._dir_desc()}")
         for n in ZONE_ENGINES:
             self.log(f"{ENGINE_LABELS[n]} | filtro de zonas de ratio_entry {self._zone_desc(n)}")
         self.log(f"{ENGINE_LABELS[ENGINE_FUNDING]} | {self._funding_desc()}"
@@ -2021,7 +2130,7 @@ class KlineBot:
         self._sync_indicators()                         # velas 1m de las recuperadas con TP RSI/VWAP
         ind_on = [ENGINE_LABELS[n] for n in RATIO_ENGINES if self.ind_cfg["enabled"].get(n)]
         ic = self.ind_cfg
-        self.log(f"TP RSI/VWAP: {', '.join(ind_on) or 'apagado en los tres bots'} | RSI({ic['rsi_period']}) "
+        self.log(f"TP RSI/VWAP: {', '.join(ind_on) or 'apagado en todos los bots'} | RSI({ic['rsi_period']}) "
                  f"< {ic['rsi_level']:g} / > {100 - ic['rsi_level']:g} · VWAP ±{ic['vwap_k']:g}σ UTC | "
                  f"demora mínima {self.min_hold_s:g} s | entrada y salida con el precio en vivo")
 
@@ -2727,19 +2836,44 @@ class KlineBot:
         """TP/SL de precio y salida por ratio de cada bot de ratio."""
         if name == ENGINE_RATIO_TP:
             return {"tp_pct": 0.0, "sl_pct": 0.0, "ratio_exit": True}
+        if name == ENGINE_RATIO_NV:      # valores de las NORMALES (referencia); el real sale de _exit_pcts
+            c = self.nv_cfg
+            return {"tp_pct": c["tp_normal"], "sl_pct": c["sl_normal"], "ratio_exit": c["ratio_exit"]}
+        if name == ENGINE_RATIO_DIR:
+            row = self.dir_cfg["tp_sl"]["NORMAL_LONG"]
+            return {"tp_pct": row["tp"], "sl_pct": row["sl"], "ratio_exit": self.dir_cfg["ratio_exit"]}
         c = self.rev_cfg if name == ENGINE_RATIO_REV else self.ratio_cfg
         return {"tp_pct": c["tp_pct"], "sl_pct": c["sl_pct"], "ratio_exit": c["ratio_exit"]}
 
-    def _ratio_exit_prices(self, entry: float, direction: str, name: str = ENGINE_RATIO) -> Tuple[float, float]:
+    def _exit_pcts(self, name: str, inverted: bool, direction: str) -> Tuple[float, float]:
+        """% de (TP, SL) de una posición de un bot de ratio. ratio/ratio_rev: los del bot, intercambiados en las
+        invertidas. ratio_nv: los de su modo. ratio_dir: los de su (modo, dirección real)."""
+        if name == ENGINE_RATIO_NV:
+            c = self.nv_cfg
+            return (c["tp_invertido"], c["sl_invertido"]) if inverted else (c["tp_normal"], c["sl_normal"])
+        if name == ENGINE_RATIO_DIR:
+            row = self.dir_cfg["tp_sl"][f"{'INVERTIDA' if inverted else 'NORMAL'}_{direction}"]
+            return row["tp"], row["sl"]
         cfg = self._exit_cfg(name)
-        return tp_sl_prices(entry, direction, cfg["tp_pct"], cfg["sl_pct"])
+        tp, sl = abs(cfg["tp_pct"]), abs(cfg["sl_pct"])
+        return (sl, tp) if inverted else (tp, sl)
+
+    def _plan_for(self, name: str, side: str, ratio_entry: float, use_zones: bool = True) -> Optional[dict]:
+        """zone_plan de una señal para el bot `name`; en ratio_nv / ratio_dir los % salen de su propia tabla."""
+        xc = self._exit_cfg(name)
+        plan = zone_plan(side, ratio_entry, xc["tp_pct"], xc["sl_pct"], self.zone_cfg.get(name) if use_zones else None)
+        if plan is not None and name in (ENGINE_RATIO_NV, ENGINE_RATIO_DIR):
+            plan["tp_pct"], plan["sl_pct"] = self._exit_pcts(name, plan["inverted"], plan["direction"])
+        return plan
+
+    def _ratio_exit_prices(self, entry: float, direction: str, name: str = ENGINE_RATIO) -> Tuple[float, float]:
+        tp, sl = self._exit_pcts(name, False, direction)
+        return tp_sl_prices(entry, direction, tp, sl)
 
     def _pos_exit_pcts(self, p: Position, name: str) -> Tuple[float, float]:
         """% de TP y SL vigentes para una abierta de un bot de ratio: los del bot, intercambiados
         si se abrió invertida por el filtro de zonas (el TP nuevo pasa a ser su SL y viceversa)."""
-        cfg = self._exit_cfg(name)
-        tp, sl = abs(cfg["tp_pct"]), abs(cfg["sl_pct"])
-        return (sl, tp) if p.inverted else (tp, sl)
+        return self._exit_pcts(name, p.inverted, p.direction)
 
     def _ratio_tp_by_ratio(self, p: Position) -> bool:
         """¿Esta abierta de ratio sale por TP por ratio? (el bot lo tiene activo y, si es invertida,
@@ -2867,21 +3001,90 @@ class KlineBot:
         for sym in syms:
             self._on_price_event(sym, "config")
 
+    def _nv_desc(self, c: Optional[dict] = None) -> str:
+        c = c or self.nv_cfg
+        return (f"NORMAL TP +{c['tp_normal']:g}% · SL -{c['sl_normal']:g}% | INVERTIDA TP +{c['tp_invertido']:g}% · "
+                f"SL -{c['sl_invertido']:g}%{' · TP por ratio' if c['ratio_exit'] else ''}")
+
+    def _dir_desc(self, c: Optional[dict] = None) -> str:
+        c = c or self.dir_cfg
+        parts = [f"{k.replace('_', ' ')} TP +{v['tp']:g}% · SL -{v['sl']:g}%" for k, v in c["tp_sl"].items()]
+        return " | ".join(parts) + (" · TP por ratio" if c["ratio_exit"] else "")
+
+    def set_nv_config(self, **kw) -> dict:
+        """En caliente: TP/SL del bot ratio_nv (también a sus abiertas) y su salida por ratio."""
+        old = self.nv_cfg
+        new = dict(old)
+        for key in NV_KEYS:
+            if kw.get(key) is not None:
+                new[key] = abs(float(kw[key]))
+                if new[key] > 1000:
+                    raise ValueError(f"{key} debe estar entre 0 y 1000")
+        if kw.get("ratio_exit") is not None:
+            new["ratio_exit"] = bool(kw["ratio_exit"])
+        if new["sl_normal"] >= 100 or new["sl_invertido"] >= 100:
+            raise ValueError("el stop loss debe ser menor que 100 %")
+        if new == old:
+            return dict(old)
+        self.nv_cfg = new
+        if any(new[k] != old[k] for k in NV_KEYS):
+            self._apply_ratio_exits((ENGINE_RATIO_NV,))
+        self._save_settings()
+        self.store.mark_dirty(True)
+        self.log(f"[config] {ENGINE_LABELS[ENGINE_RATIO_NV]}: {self._nv_desc()}")
+        return dict(self.nv_cfg)
+
+    def set_dir_config(self, tp_sl: Optional[dict] = None, ratio_exit: Optional[bool] = None) -> dict:
+        """En caliente: tabla TP/SL por (modo, dirección) de ratio_dir. `tp_sl` puede ser parcial:
+        {"INVERTIDA_SHORT": {"tp": 4.9, "sl": 8}}."""
+        old = self.dir_cfg
+        new = {"tp_sl": {k: dict(v) for k, v in old["tp_sl"].items()}, "ratio_exit": old["ratio_exit"]}
+        for key, row in (tp_sl or {}).items():
+            if key not in DIR_KEYS or not isinstance(row, dict):
+                raise ValueError(f"combinación desconocida: {key} (usa {', '.join(DIR_KEYS)})")
+            for f in ("tp", "sl"):
+                if row.get(f) is not None:
+                    v = abs(float(row[f]))
+                    if v > 1000:
+                        raise ValueError(f"{key}.{f} debe estar entre 0 y 1000")
+                    new["tp_sl"][key][f] = v
+            if new["tp_sl"][key]["sl"] >= 100:
+                raise ValueError("el stop loss debe ser menor que 100 %")
+        if ratio_exit is not None:
+            new["ratio_exit"] = bool(ratio_exit)
+        if new == old:
+            return {"tp_sl": {k: dict(v) for k, v in old["tp_sl"].items()}, "ratio_exit": old["ratio_exit"]}
+        self.dir_cfg = new
+        if new["tp_sl"] != old["tp_sl"]:
+            self._apply_ratio_exits((ENGINE_RATIO_DIR,))
+        self._save_settings()
+        self.store.mark_dirty(True)
+        self.log(f"[config] {ENGINE_LABELS[ENGINE_RATIO_DIR]}: {self._dir_desc()}")
+        return {"tp_sl": {k: dict(v) for k, v in new["tp_sl"].items()}, "ratio_exit": new["ratio_exit"]}
+
     def _rev_desc(self, c: Optional[dict] = None) -> str:
         c = c or self.rev_cfg
+        tp = f"{c['rev_tp_usdt']:g} USDT fijos" if c["rev_tp_mode"] == "usdt" else f"{c['rev_recover_pct']:g}% de la pérdida"
+        sl = f"{c['rev_sl_usdt']:g} USDT fijos" if c["rev_sl_mode"] == "usdt" else f"{c['rev_sl_pct']:g}% de (pérdida × {c['rev_mult']:g})"
         return (f"TP +{c['tp_pct']:g}% · SL -{c['sl_pct']:g}% por precio{' · TP por ratio' if c['ratio_exit'] else ''} | "
                 f"venganza {'ON' if c['revenge'] else 'OFF'}: ×{c['rev_mult']:g} notional, "
-                f"{'contraria' if c['rev_dir'] == 'opposite' else 'misma dirección'}, TP {c['rev_recover_pct']:g}% "
-                f"de la pérdida, SL {c['rev_sl_pct']:g}% de (pérdida × {c['rev_mult']:g})")
+                f"{'contraria' if c['rev_dir'] == 'opposite' else 'misma dirección'}, TP {tp}, SL {sl}")
 
     def set_rev_config(self, **kw) -> dict:
         """Ajusta en caliente el bot ratio + venganza: TP/SL de precio (también a sus abiertas),
         salida por ratio y la venganza (activa, multiplicador, % a recuperar, SL, dirección)."""
         old = self.rev_cfg
         new = dict(old)
-        for key in ("tp_pct", "sl_pct", "rev_mult", "rev_recover_pct", "rev_sl_pct"):
+        for key in ("tp_pct", "sl_pct", "rev_mult", "rev_recover_pct", "rev_sl_pct", "rev_tp_usdt", "rev_sl_usdt"):
             if kw.get(key) is not None:
                 new[key] = abs(float(kw[key]))
+                if not isfinite(new[key]):
+                    raise ValueError(f"{key} debe ser un número finito")
+        for key in ("rev_tp_mode", "rev_sl_mode"):
+            if kw.get(key) is not None:
+                if kw[key] not in ("pct", "usdt"):
+                    raise ValueError(f"{key} debe ser pct o usdt")
+                new[key] = kw[key]
         for key in ("ratio_exit", "revenge"):
             if kw.get(key) is not None:
                 new[key] = bool(kw[key])
@@ -2893,8 +3096,13 @@ class KlineBot:
             raise ValueError("el stop loss debe ser menor que 100 %")
         if not 0 < new["rev_mult"] <= 100:
             raise ValueError("el multiplicador de la venganza debe estar entre 0 y 100")
-        if not 0 < new["rev_recover_pct"] <= 1000 or not 0 < new["rev_sl_pct"] <= 1000:
-            raise ValueError("los % de la venganza deben estar entre 0 y 1000")
+        if not 0 < new["rev_recover_pct"] <= 100000:
+            raise ValueError("La recuperación debe estar entre 0 y 100000 %")
+        if not 0 < new["rev_sl_pct"] <= 1000:
+            raise ValueError("El SL de venganza debe estar entre 0 y 1000 %")
+        for key in ("rev_tp_usdt", "rev_sl_usdt"):
+            if not 0 < new[key] <= REVENGE_USDT_MAX:
+                raise ValueError(f"{key} debe ser mayor que 0 y como máximo {REVENGE_USDT_MAX:g} USDT")
         if new == old:
             return dict(old)
         self.rev_cfg = new
@@ -2912,8 +3120,8 @@ class KlineBot:
 
     def _open_revenge(self, eng: Engine, lost: Position, price: float, loss: float, reason: str) -> None:
         """Trade de venganza: tras cerrar `lost` con pérdida `loss` (USD, > 0) abre otra operación
-        con notional × N. TP = rev_recover_pct % de la pérdida; SL = rev_sl_pct % de (pérdida × N),
-        ambos en USD netos de fees. Si la venganza pierde no se encadena otra."""
+        con notional × N. TP/SL independientes en porcentaje o USDT fijos, netos de fees.
+        Si la venganza pierde no se encadena otra."""
         c = self.rev_cfg
         if not c["revenge"]:
             return
@@ -2947,16 +3155,10 @@ class KlineBot:
 
     def _revenge_levels(self, side: str, px: float, qty: float, loss: float) -> Tuple[float, float, float, float]:
         """(TP, SL, TP en USD, SL en USD) de una venganza de `qty` que entra a `px` tras perder `loss` USD:
-        TP = rev_recover_pct % de la pérdida y SL = rev_sl_pct % de (pérdida × N), netos de fees."""
-        c = self.rev_cfg
-        tp_usd = loss * c["rev_recover_pct"] / 100.0
-        sl_usd = loss * c["rev_mult"] * c["rev_sl_pct"] / 100.0
-        fees = 2 * qty * px * self.fee_pct / 100.0            # entrada + salida (aprox.)
-        tp_move = (tp_usd + fees) / qty
-        sl_move = max(sl_usd - fees, sl_usd * 0.1) / qty
-        if side == LONG:
-            return px + tp_move, max(px - sl_move, 0.0), tp_usd, sl_usd
-        return max(px - tp_move, 0.0), px + sl_move, tp_usd, sl_usd
+        Los objetivos pueden ser porcentuales o USDT fijos, netos de fees."""
+        tp_usd, sl_usd = revenge_amounts(self.rev_cfg, loss)
+        tp, sl = revenge_exit_prices(side, px, qty, tp_usd, sl_usd, self.fee_pct)
+        return tp, sl, tp_usd, sl_usd
 
     def _rev_stop_plan(self, pos: Position) -> Optional[dict]:
         """La venganza contraria que se deja puesta en Binance al abrir: una entrada STOP_MARKET en el SL de
@@ -2975,7 +3177,11 @@ class KlineBot:
                                      f.get("minQty", 0.0), f.get("minNotional", 5.0), MAX_NOTIONAL_OVER)
         if qty <= 0:
             return None
-        tp, sl, tp_usd, sl_usd = self._revenge_levels(side, trig, qty, loss)
+        try:
+            tp, sl, tp_usd, sl_usd = self._revenge_levels(side, trig, qty, loss)
+        except ValueError as exc:
+            self.log(f"[venganza] STOP no programado para #{pos.trade_id}: {exc}")
+            return None
         return {"side": side, "trigger": trig, "qty": qty, "tp": tp, "sl": sl, "tp_usd": tp_usd,
                 "sl_usd": sl_usd, "loss": loss}
 
@@ -2986,7 +3192,12 @@ class KlineBot:
             self._cancel_rev_stop(pos)
             return
         levels = (plan["trigger"], plan["qty"], plan["tp"], plan["sl"])
+        usd = (plan["tp_usd"], plan["sl_usd"])
+        usd_changed = usd != (pos.rev_stop_tp_usd, pos.rev_stop_sl_usd)
+        pos.rev_stop_tp_usd, pos.rev_stop_sl_usd = usd
         if pos.rev_stop_id and levels == (pos.rev_stop_px, pos.rev_stop_qty, pos.rev_stop_tp, pos.rev_stop_sl):
+            if usd_changed:                     # solo se guarda si cambió algo (cada guardado es una escritura)
+                self.store.mark_dirty(True)
             return
         if not pos.rev_stop_id:
             pos.rev_stop_id = self._next_trade_id()
@@ -3018,21 +3229,25 @@ class KlineBot:
                             "direction": SHORT if pos.direction == LONG else LONG, "strategy": ENGINE_RATIO_REV})
         pos.rev_stop_id = 0
         pos.rev_stop_px = pos.rev_stop_qty = pos.rev_stop_tp = pos.rev_stop_sl = 0.0
+        pos.rev_stop_tp_usd = pos.rev_stop_sl_usd = 0.0
         self.store.mark_dirty(True)
 
     def _adopt_rev_stop(self, eng: Engine, lost: Position, price: float, loss: float, reason: str) -> None:
         """`lost` cerró en su SL: la venganza contraria ya entró en Binance con su TP y SL (la puso el executor
         al dispararse). Aquí solo se registra en papel, sin mandar otra apertura."""
         side = SHORT if lost.direction == LONG else LONG
-        c = self.rev_cfg
         now = time.time()
         qty = lost.rev_stop_qty
+        # No reinterpretar una orden existente con la configuración que acaba de cambiar.
+        # Compatibilidad con snapshots anteriores que solo guardaban los precios.
+        tp_usd = lost.rev_stop_tp_usd or max(0.0, net_pnl_usd(lost.rev_stop_tp, lost.rev_stop_px, qty, side, self.fee_pct))
+        sl_usd = lost.rev_stop_sl_usd or max(0.0, -net_pnl_usd(lost.rev_stop_sl, lost.rev_stop_px, qty, side, self.fee_pct))
         pos = Position(
             trade_id=lost.rev_stop_id, symbol=lost.symbol, direction=side, entry_price=price, qty=qty,
             notional=qty * price, tp_price=lost.rev_stop_tp, sl_price=lost.rev_stop_sl, signal_pct=-loss,
             candle_open=lost.entry_price, candle_close=price, candle_time=int(now * 1000), last_price=price,
             strategy=eng.name, inverted=False, sent=True, revenge=True, rev_parent=lost.trade_id,
-            rev_tp_usd=loss * c["rev_recover_pct"] / 100.0, rev_sl_usd=loss * c["rev_mult"] * c["rev_sl_pct"] / 100.0,
+            rev_tp_usd=tp_usd, rev_sl_usd=sl_usd,
             ex_tp=lost.rev_stop_tp, signal_price=lost.rev_stop_px, entry_src="stop en Binance",
         )
         with self.lock:
@@ -3056,7 +3271,11 @@ class KlineBot:
         sym = lost.symbol
         now = time.time()
         eff = qty * px
-        tp_px, sl_px, tp_usd, sl_usd = self._revenge_levels(side, px, qty, loss)
+        try:
+            tp_px, sl_px, tp_usd, sl_usd = self._revenge_levels(side, px, qty, loss)
+        except ValueError as exc:
+            self.log(f"[venganza] #{lost.trade_id}: {exc}")
+            return note(f"venganza saltada: {exc}")
         pos = Position(
             trade_id=self._next_trade_id(), symbol=sym, direction=side,
             entry_price=px, qty=qty, notional=eff, tp_price=tp_px, sl_price=sl_px,
@@ -3626,7 +3845,7 @@ class KlineBot:
                 return default
             return v if lo <= v <= hi else default
 
-        cfg = {"enabled": {n: bool(en.get(n, False)) for n in RATIO_ENGINES},
+        cfg = {"enabled": {n: bool(en.get(n, IND_DEFAULT_ON.get(n, False))) for n in RATIO_ENGINES},
                "rsi_period": num("rsi_period", IND_RSI_PERIOD, 2, 100, int),
                "rsi_level": num("rsi_level", IND_RSI_LEVEL, 0.1, 49.9),
                "vwap_k": num("vwap_k", IND_VWAP_K, 0.1, 10.0),
@@ -4142,8 +4361,7 @@ class KlineBot:
             return skip(f"ignorada: dato de ratio de hace {age_s:.0f}s")
         if eng.paused:
             return skip("pausado")
-        xc = self._exit_cfg(eng.name)
-        plan = zone_plan(side, last[1], xc["tp_pct"], xc["sl_pct"], self.zone_cfg.get(eng.name))
+        plan = self._plan_for(eng.name, side, last[1])
         if plan is None:
             return skip(f"no_operar: zona ALTA (ratio {last[1]:g} > {self.zone_cfg[eng.name]['limite_normal']:g})")
         signal_side, side = side, plan["direction"]          # dirección que se abre de verdad
@@ -4180,8 +4398,7 @@ class KlineBot:
         """Abre la posición del bot de ratio con la entrada en papel `price` (precio en vivo).
         `plan` (zone_plan) dice la dirección real y los % de TP/SL; sin plan, la de la señal."""
         if plan is None:
-            xc = self._exit_cfg(eng.name)
-            plan = zone_plan(signal_side, last[1], xc["tp_pct"], xc["sl_pct"], None)
+            plan = self._plan_for(eng.name, signal_side, last[1], use_zones=False)
         side = plan["direction"]
         with self.lock:
             if any(p.symbol == sym and p.direction == side and not p.revenge for p in eng.positions.values()):
@@ -4252,6 +4469,8 @@ class KlineBot:
         rows.sort(key=lambda r: abs(r["pct24"] or 0), reverse=True)
         return {
             "cfg": cfg, "rev": dict(self.rev_cfg), "revenge_count": self.revenge_count,
+            "nv": dict(self.nv_cfg),
+            "dir": {"tp_sl": {k: dict(v) for k, v in self.dir_cfg["tp_sl"].items()}, "ratio_exit": self.dir_cfg["ratio_exit"]},
             "zones": {n: dict(z) for n, z in self.zone_cfg.items()},
             "rows": rows, "watch_count": len(self.watch),
             "long_enabled": not eng.blocked[LONG], "short_enabled": not eng.blocked[SHORT],
@@ -5841,7 +6060,7 @@ def api_indicators_set():
     if "enabled" in data:
         name = data.get("engine")
         if name not in RATIO_ENGINES:
-            return jsonify({"ok": False, "error": "engine debe ser ratio, ratio_tp o ratio_rev"}), 400
+            return jsonify({"ok": False, "error": "engine debe ser " + ", ".join(RATIO_ENGINES)}), 400
         vals["enabled"] = {name: _flag(data["enabled"])}
     for key, cast in (("rsi_period", int), ("rsi_level", float), ("vwap_k", float)):
         if data.get(key) in (None, ""):
@@ -5911,6 +6130,10 @@ def api_ratio_set():
     data = request.get_json(silent=True) or {}
     if data.get("engine") == ENGINE_RATIO_REV:
         return _rev_set(data)
+    if data.get("engine") == ENGINE_RATIO_NV:
+        return _nv_set(data)
+    if data.get("engine") == ENGINE_RATIO_DIR:
+        return _dir_set(data)
     vals = {}
     for key, lo, hi in (("watch_min_pct", 0, 1000), ("drop_min_pct", 0, 100), ("drop_max_pct", 0, 100),
                         ("tp_pct", None, 1000), ("sl_pct", None, 99.9)):
@@ -5938,11 +6161,65 @@ def api_ratio_set():
     return jsonify({"ok": True, **cfg})
 
 
+def _nv_set(data: dict):
+    """Bot ratio_nv: {"engine": "ratio_nv", "tp_normal": 10, "sl_normal": 2.7, "tp_invertido": 4.9,
+    "sl_invertido": 6.9, "ratio_exit": true}. También se aplica a las abiertas."""
+    vals = {}
+    for key in NV_KEYS:
+        if data.get(key) in (None, ""):
+            continue
+        try:
+            vals[key] = abs(float(data[key]))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": f"{key} inválido"}), 400
+    if "ratio_exit" in data:
+        vals["ratio_exit"] = _flag(data["ratio_exit"])
+    if not vals:
+        return jsonify({"ok": False, "error": "Nada que cambiar"}), 400
+    try:
+        return jsonify({"ok": True, "engine": ENGINE_RATIO_NV, **bot.set_nv_config(**vals)})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+
+def _dir_set(data: dict):
+    """Bot ratio_dir: {"engine": "ratio_dir", "tp_sl": {"NORMAL_LONG": {"tp": 10, "sl": 2.7}, ...}, "ratio_exit": true}.
+    Claves: NORMAL_LONG, NORMAL_SHORT, INVERTIDA_LONG, INVERTIDA_SHORT (dirección real de la posición)."""
+    table = data.get("tp_sl")
+    vals: dict = {}
+    if table is not None:
+        if not isinstance(table, dict):
+            return jsonify({"ok": False, "error": "tp_sl debe ser un objeto"}), 400
+        clean: dict = {}
+        for key, row in table.items():
+            if not isinstance(row, dict):
+                return jsonify({"ok": False, "error": f"{key} inválido"}), 400
+            clean[key] = {}
+            for f in ("tp", "sl"):
+                if row.get(f) in (None, ""):
+                    continue
+                try:
+                    clean[key][f] = abs(float(row[f]))
+                except (TypeError, ValueError):
+                    return jsonify({"ok": False, "error": f"{key}.{f} inválido"}), 400
+        vals["tp_sl"] = clean
+    if "ratio_exit" in data:
+        vals["ratio_exit"] = _flag(data["ratio_exit"])
+    if not vals:
+        return jsonify({"ok": False, "error": "Nada que cambiar"}), 400
+    try:
+        return jsonify({"ok": True, "engine": ENGINE_RATIO_DIR, **bot.set_dir_config(**vals)})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+
 def _rev_set(data: dict):
     """Bot ratio + venganza: {"engine": "ratio_rev", "tp_pct": 10, "sl_pct": 5, "ratio_exit": true,
-    "revenge": true, "rev_mult": 10, "rev_recover_pct": 65, "rev_sl_pct": 100, "rev_dir": "opposite"|"same"}."""
+    "revenge": true, "rev_mult": 10, "rev_recover_pct": 65, "rev_sl_pct": 100,
+    "rev_tp_mode": "pct"|"usdt", "rev_sl_mode": "pct"|"usdt", "rev_tp_usdt": 6,
+    "rev_sl_usdt": 6, "rev_dir": "opposite"|"same"}."""
     vals = {}
-    for key in ("tp_pct", "sl_pct", "rev_mult", "rev_recover_pct", "rev_sl_pct"):
+    for key in ("tp_pct", "sl_pct", "rev_mult", "rev_recover_pct", "rev_sl_pct", "rev_tp_usdt", "rev_sl_usdt"):
         if data.get(key) in (None, ""):
             continue
         try:
@@ -5954,6 +6231,9 @@ def _rev_set(data: dict):
             vals[key] = _flag(data[key])
     if data.get("rev_dir"):
         vals["rev_dir"] = str(data["rev_dir"])
+    for key in ("rev_tp_mode", "rev_sl_mode"):
+        if key in data:
+            vals[key] = str(data[key])
     if not vals:
         return jsonify({"ok": False, "error": "Nada que cambiar"}), 400
     try:
@@ -6391,6 +6671,8 @@ HTML = r"""<!doctype html>
   .rev-h { display:flex; align-items:center; justify-content:space-between; gap:10px; }
   .rev-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:13px; }
   .rev-row > span:first-child { color:var(--muted); min-width:170px; }
+  #revExitForm label[hidden] { display:none !important; }
+  #revExitForm select { width:auto; max-width:100%; }
   input.mini { flex:none; width:84px; padding:6px 8px; text-align:center; font-weight:700; }
   .switch { width:46px; height:26px; border-radius:99px; padding:0; position:relative; background:var(--line-strong); border:0; }
   .switch i { position:absolute; top:3px; left:3px; width:20px; height:20px; border-radius:50%; background:#fff; transition:left .15s; }
@@ -6623,11 +6905,17 @@ HTML = r"""<!doctype html>
             <div class="rev-row"><span>Notional de la venganza</span>
               <span class="seg" id="revMultSeg"></span>
               <input id="revMult" class="mini" type="number" step="0.5" min="0.5" max="100" title="Multiplicador personalizado"></div>
-            <div class="rev-row"><span>Recuperar de la pérdida</span>
-              <input id="revRecover" class="mini" type="number" step="1" min="1" max="1000"><span class="muted">%</span></div>
-            <div class="rev-row"><span>Stop loss de la venganza</span>
-              <span class="seg" id="revSlSeg"></span>
-              <input id="revSl" class="mini" type="number" step="1" min="1" max="1000"><span class="muted">%</span></div>
+            <form id="revExitForm" style="display:grid;gap:8px">
+              <div class="rev-row"><span>Take profit de la venganza</span>
+                <select id="revTpMode" aria-label="Unidad de TP"><option value="pct">Porcentaje (%)</option><option value="usdt">USDT fijos</option></select>
+                <label id="revTpPctBox"><input id="revRecover" class="mini" type="number" step="any" min="0.000001" max="100000" aria-label="TP en porcentaje"> %</label>
+                <label id="revTpUsdBox" hidden><input id="revTpUsdt" class="mini" type="number" step="any" min="0.000001" max="100000" value="6" aria-label="TP en USDT"> USDT</label></div>
+              <div class="rev-row"><span>Stop loss de la venganza</span>
+                <select id="revSlMode" aria-label="Unidad de SL"><option value="pct">Porcentaje (%)</option><option value="usdt">USDT fijos</option></select>
+                <label id="revSlPctBox"><input id="revSl" class="mini" type="number" step="any" min="0.000001" max="1000" aria-label="SL en porcentaje"> %</label>
+                <label id="revSlUsdBox" hidden><input id="revSlUsdt" class="mini" type="number" step="any" min="0.000001" max="100000" value="6" aria-label="SL en USDT"> USDT</label></div>
+              <div class="rev-row"><button type="submit" id="revSave" class="small">Guardar TP / SL de venganza</button><button type="button" id="revReset" class="small ghost">Descartar cambios</button><span class="muted" id="revDraftNote"></span></div>
+            </form>
             <div class="rev-row"><span>Dirección</span><span class="seg" id="revDirSeg"></span></div>
             <div class="note" id="revNote"></div>
             <div id="revMsg" class="muted msg"></div>
@@ -6648,6 +6936,96 @@ HTML = r"""<!doctype html>
           </form>
           <div class="row c" style="margin-top:10px"><span class="muted" style="font-size:12px">Zona alta (ratio &gt; límite normal):</span> <span class="seg" id="zHigh_ratio_rev"></span></div>
           <div class="note" id="zNote_ratio_rev"></div>
+        </div>
+      </div>
+    </details>
+
+    <details class="panel" data-key="b_ratio_nv" open>
+      <summary>Bot ratio normal / invertido <span class="hint" id="r4Sum"></span><span class="right" id="r4State"></span></summary>
+      <div class="body">
+        <div class="cols2">
+          <div class="box">
+            <h4>Salida <span class="muted" style="font-weight:400">· también para las abiertas</span></h4>
+            <form id="nvForm">
+              <label class="f">TP normal, % a favor <span id="nvCur_tp_normal"></span>
+                <input name="tp_normal" type="number" step="0.1" min="0" max="1000" placeholder="0 = apagado"></label>
+              <label class="f">SL normal, % en contra <span id="nvCur_sl_normal"></span>
+                <input name="sl_normal" type="number" step="0.1" min="0" max="1000" placeholder="0 = apagado"></label>
+              <label class="f">TP invertida, % a favor <span id="nvCur_tp_invertido"></span>
+                <input name="tp_invertido" type="number" step="0.1" min="0" max="1000" placeholder="0 = apagado"></label>
+              <label class="f">SL invertida, % en contra <span id="nvCur_sl_invertido"></span>
+                <input name="sl_invertido" type="number" step="0.1" min="0" max="1000" placeholder="0 = apagado"></label>
+              <button type="submit">Guardar</button>
+            </form>
+            <div class="row c" style="margin-top:10px">
+              <button type="button" class="small" data-act="xRatioExit" data-eng="ratio_nv" id="xBtnExit_ratio_nv">—</button>
+            </div>
+            <div class="note">Mismo TP/SL en LONG y SHORT. Las invertidas usan sus propios valores (no se intercambian).</div>
+          </div>
+          <div class="box"><h4>Direcciones y estado</h4><div class="row c" id="rb_ratio_nv"></div></div>
+        </div>
+        <div class="box" style="margin-top:12px">
+          <h4>Filtro por zonas de ratio_entry <span class="st" id="zSt_ratio_nv">—</span></h4>
+          <div class="row c">
+            <button type="button" class="switch" data-act="zoneToggle" data-zeng="ratio_nv" id="zOn_ratio_nv" aria-label="Activar o desactivar el filtro de zonas"><i></i></button>
+            <button type="button" class="small" data-act="zoneTpInv" data-zeng="ratio_nv" id="zTpInv_ratio_nv">—</button>
+          </div>
+          <form id="zForm_ratio_nv" data-zone="ratio_nv" style="margin-top:10px">
+            <label class="f">Invertir si ratio_entry ≤ <span id="zCurInv_ratio_nv"></span>
+              <input name="limite_invertir" type="number" step="0.01" min="0.01" max="1000" placeholder="ej. 1.31"></label>
+            <label class="f">Normal si ratio_entry ≤ <span id="zCurNor_ratio_nv"></span>
+              <input name="limite_normal" type="number" step="0.01" min="0.01" max="1000" placeholder="ej. 2.0"></label>
+            <button type="submit">Guardar</button>
+          </form>
+          <div class="row c" style="margin-top:10px"><span class="muted" style="font-size:12px">Zona alta (ratio &gt; límite normal):</span> <span class="seg" id="zHigh_ratio_nv"></span></div>
+          <div class="note" id="zNote_ratio_nv"></div>
+        </div>
+      </div>
+    </details>
+
+    <details class="panel" data-key="b_ratio_dir" open>
+      <summary>Bot ratio por dirección <span class="hint" id="r5Sum"></span><span class="right" id="r5State"></span></summary>
+      <div class="body">
+        <div class="cols2">
+          <div class="box">
+            <h4>Salida por modo y dirección <span class="muted" style="font-weight:400">· también para las abiertas</span></h4>
+            <form id="dirForm">
+              <div class="rev-row"><span>Normal · LONG <span class="muted" id="dirCur_NORMAL_LONG"></span></span>
+                TP <input name="NORMAL_LONG_tp" class="mini" type="number" step="0.1" min="0" max="1000"> %
+                SL <input name="NORMAL_LONG_sl" class="mini" type="number" step="0.1" min="0" max="99.9"> %</div>
+              <div class="rev-row"><span>Normal · SHORT <span class="muted" id="dirCur_NORMAL_SHORT"></span></span>
+                TP <input name="NORMAL_SHORT_tp" class="mini" type="number" step="0.1" min="0" max="1000"> %
+                SL <input name="NORMAL_SHORT_sl" class="mini" type="number" step="0.1" min="0" max="99.9"> %</div>
+              <div class="rev-row"><span>Invertida · LONG <span class="muted" id="dirCur_INVERTIDA_LONG"></span></span>
+                TP <input name="INVERTIDA_LONG_tp" class="mini" type="number" step="0.1" min="0" max="1000"> %
+                SL <input name="INVERTIDA_LONG_sl" class="mini" type="number" step="0.1" min="0" max="99.9"> %</div>
+              <div class="rev-row"><span>Invertida · SHORT <span class="muted" id="dirCur_INVERTIDA_SHORT"></span></span>
+                TP <input name="INVERTIDA_SHORT_tp" class="mini" type="number" step="0.1" min="0" max="1000"> %
+                SL <input name="INVERTIDA_SHORT_sl" class="mini" type="number" step="0.1" min="0" max="99.9"> %</div>
+              <button type="submit" style="margin-top:8px">Guardar</button>
+            </form>
+            <div class="row c" style="margin-top:10px">
+              <button type="button" class="small" data-act="xRatioExit" data-eng="ratio_dir" id="xBtnExit_ratio_dir">—</button>
+            </div>
+            <div class="note">La dirección es la de la posición abierta (en una invertida, la contraria a la señal). Campo vacío = no cambia.</div>
+          </div>
+          <div class="box"><h4>Direcciones y estado</h4><div class="row c" id="rb_ratio_dir"></div></div>
+        </div>
+        <div class="box" style="margin-top:12px">
+          <h4>Filtro por zonas de ratio_entry <span class="st" id="zSt_ratio_dir">—</span></h4>
+          <div class="row c">
+            <button type="button" class="switch" data-act="zoneToggle" data-zeng="ratio_dir" id="zOn_ratio_dir" aria-label="Activar o desactivar el filtro de zonas"><i></i></button>
+            <button type="button" class="small" data-act="zoneTpInv" data-zeng="ratio_dir" id="zTpInv_ratio_dir">—</button>
+          </div>
+          <form id="zForm_ratio_dir" data-zone="ratio_dir" style="margin-top:10px">
+            <label class="f">Invertir si ratio_entry ≤ <span id="zCurInv_ratio_dir"></span>
+              <input name="limite_invertir" type="number" step="0.01" min="0.01" max="1000" placeholder="ej. 1.31"></label>
+            <label class="f">Normal si ratio_entry ≤ <span id="zCurNor_ratio_dir"></span>
+              <input name="limite_normal" type="number" step="0.01" min="0.01" max="1000" placeholder="ej. 2.0"></label>
+            <button type="submit">Guardar</button>
+          </form>
+          <div class="row c" style="margin-top:10px"><span class="muted" style="font-size:12px">Zona alta (ratio &gt; límite normal):</span> <span class="seg" id="zHigh_ratio_dir"></span></div>
+          <div class="note" id="zNote_ratio_dir"></div>
         </div>
       </div>
     </details>
@@ -6810,19 +7188,31 @@ const bytes = b => b >= 1073741824 ? (b/1073741824).toFixed(2) + ' GB' : b >= 10
 const tag = d => `<span class="tag ${esc(d)}">${esc(d)}</span>`;
 const store = {get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
                set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }};
-const ENGINES = ['ratio', 'ratio_tp', 'ratio_rev', 'funding', 'close', 'live'];
-const RATIO = ['ratio', 'ratio_tp', 'ratio_rev'];
-const SHORT_LABEL = {ratio: 'Ratio TP/SL', ratio_tp: 'Ratio solo TP', ratio_rev: 'Ratio venganza', funding: 'Funding', close: 'Al cierre', live: 'En vivo'};
-const PANEL_OF = {ratio: 'b_ratio1', ratio_tp: 'b_ratio_tp', ratio_rev: 'b_ratio_rev', funding: 'b_funding', close: 'b_klines', live: 'b_klines'};
+const ENGINES = ['ratio', 'ratio_tp', 'ratio_rev', 'ratio_nv', 'ratio_dir', 'funding', 'close', 'live'];
+const RATIO = ['ratio', 'ratio_tp', 'ratio_rev', 'ratio_nv', 'ratio_dir'];
+const DIRKEYS = ['NORMAL_LONG', 'NORMAL_SHORT', 'INVERTIDA_LONG', 'INVERTIDA_SHORT'];
+const NVKEYS = ['tp_normal', 'sl_normal', 'tp_invertido', 'sl_invertido'];
+const SHORT_LABEL = {ratio: 'Ratio TP/SL', ratio_tp: 'Ratio solo TP', ratio_rev: 'Ratio venganza', ratio_nv: 'Ratio normal/inv.', ratio_dir: 'Ratio por dirección', funding: 'Funding', close: 'Al cierre', live: 'En vivo'};
+const PANEL_OF = {ratio: 'b_ratio1', ratio_tp: 'b_ratio_tp', ratio_rev: 'b_ratio_rev', ratio_nv: 'b_ratio_nv', ratio_dir: 'b_ratio_dir', funding: 'b_funding', close: 'b_klines', live: 'b_klines'};
 const hms = ts => ts ? new Date(ts * 1000).toISOString().slice(11, 19) : '—';
 // Salida de cada bot de ratio: {tp_pct, sl_pct, ratio_exit}.
-const exitOf = (d, n) => n === 'ratio_tp' ? {tp_pct: 0, sl_pct: 0, ratio_exit: true} : ((n === 'ratio_rev' ? (d.ratio || {}).rev : (d.ratio || {}).cfg) || {});
+const exitOf = (d, n) => {
+  const R = d.ratio || {};
+  if (n === 'ratio_tp') return {tp_pct: 0, sl_pct: 0, ratio_exit: true};
+  if (n === 'ratio_nv') { const c = R.nv || {}; return {tp_pct: c.tp_normal, sl_pct: c.sl_normal, ratio_exit: c.ratio_exit}; }
+  if (n === 'ratio_dir') { const c = R.dir || {}, w = (c.tp_sl || {}).NORMAL_LONG || {}; return {tp_pct: w.tp, sl_pct: w.sl, ratio_exit: c.ratio_exit}; }
+  return (n === 'ratio_rev' ? R.rev : R.cfg) || {};
+};
+const nvText = c => `Normal ${c.tp_normal}/${c.sl_normal} · Invertida ${c.tp_invertido}/${c.sl_invertido}${c.ratio_exit ? ' · TP ratio' : ''}`;
+const dirText = c => DIRKEYS.map(k => { const w = (c.tp_sl || {})[k] || {}; return `${k[0]}-${k.endsWith('LONG') ? 'L' : 'S'} ${w.tp}/${w.sl}`; }).join(' · ') + (c.ratio_exit ? ' · TP ratio' : '');
+const exitText = (d, n, xc) => n === 'ratio_tp' ? 'solo TP ratio' : n === 'ratio_nv' ? nvText((d.ratio || {}).nv || {}) : n === 'ratio_dir' ? dirText((d.ratio || {}).dir || {}) : tpsl(xc);
 const tpsl = c => `TP ${c.tp_pct > 0 ? '+' + c.tp_pct + '%' : 'off'} · SL ${c.sl_pct > 0 ? '−' + c.sl_pct + '%' : 'off'}${c.ratio_exit ? ' · TP ratio' : ''}`;
 const VIEWS = ['resumen', 'operaciones', 'bots', 'mercado', 'historial', 'sistema'];
 let cur = store.get('botkline_engine', 'ratio'); if (!ENGINES.includes(cur)) cur = 'ratio';
 let opFilter = store.get('botkline_opfilter', 'all');
 let evEngine = store.get('botkline_evengine', 'close'); if (!['close', 'live'].includes(evEngine)) evEngine = 'close';
 let view = 'resumen', last = null;
+let revExitDirty = false, revExitSaving = false;
 q('exToken').value = store.get('botkline_token', '');
 
 // ── Tema: auto → claro → oscuro ──
@@ -6947,7 +7337,7 @@ function tradeCard(p, d, compact) {
 }
 
 // Filtro por zonas de ratio_entry (bots ratio y ratio_rev).
-function renderZone(n, z, xc) {
+function renderZone(n, z, xc, d) {
   const on = !!z.filtro_ratio_activo, sw = q('zOn_' + n);
   if (!sw) return;
   sw.dataset.on = on ? '1' : ''; sw.classList.toggle('on', on);
@@ -6960,6 +7350,15 @@ function renderZone(n, z, xc) {
   q('zCurNor_' + n).textContent = `(ahora ${z.limite_normal})`;
   q('zHigh_' + n).innerHTML = seg([[n + ':normal', 'Normal'], [n + ':no_operar', 'No operar']], n + ':' + z.zona_alta_modo, 'zhigh');
   const tp = xc.tp_pct > 0 ? '+' + xc.tp_pct + '%' : 'off', sl = xc.sl_pct > 0 ? '−' + xc.sl_pct + '%' : 'off';
+  if (n === 'ratio_nv' || n === 'ratio_dir') {
+    const R = (d && d.ratio) || {}, nv = R.nv || {}, dr = (R.dir || {}).tp_sl || {};
+    const inv = n === 'ratio_nv' ? `TP +${nv.tp_invertido}% · SL −${nv.sl_invertido}%` : `LONG ${(dr.INVERTIDA_LONG || {}).tp}/${(dr.INVERTIDA_LONG || {}).sl} · SHORT ${(dr.INVERTIDA_SHORT || {}).tp}/${(dr.INVERTIDA_SHORT || {}).sl} (TP/SL %)`;
+    const nor = n === 'ratio_nv' ? `TP +${nv.tp_normal}% · SL −${nv.sl_normal}%` : `LONG ${(dr.NORMAL_LONG || {}).tp}/${(dr.NORMAL_LONG || {}).sl} · SHORT ${(dr.NORMAL_SHORT || {}).tp}/${(dr.NORMAL_SHORT || {}).sl} (TP/SL %)`;
+    q('zNote_' + n).innerHTML = !on ? 'Apagado: todas las señales se abren en su dirección y usan la salida normal.'
+      : `Al abrir cada señal NUEVA: ratio_entry ≤ <b>${z.limite_invertir}</b> → <b>invertida</b> (dirección contraria; ${inv}${z.tp_ratio_en_invertidas ? '; TP por ratio con la dirección original de la señal' : '; sin TP por ratio'}). `
+      + `Hasta <b>${z.limite_normal}</b> → normal (${nor}). Por encima → ${z.zona_alta_modo === 'no_operar' ? '<b>no se abre</b>' : 'normal'}. Las abiertas no cambian de dirección.`;
+    return;
+  }
   q('zNote_' + n).innerHTML = !on ? 'Apagado: todas las señales se abren en su dirección, como siempre.'
     : `Al abrir cada señal NUEVA: ratio_entry ≤ <b>${z.limite_invertir}</b> → <b>invertida</b> (dirección contraria, TP ${xc.sl_pct > 0 ? '+' + xc.sl_pct + '%' : 'off'} · SL ${xc.tp_pct > 0 ? '−' + xc.tp_pct + '%' : 'off'}, TP y SL intercambiados${z.tp_ratio_en_invertidas ? '; TP por ratio con la dirección original de la señal' : '; sin TP por ratio'}). `
     + `Hasta <b>${z.limite_normal}</b> → normal (TP ${tp} · SL ${sl}). Por encima → ${z.zona_alta_modo === 'no_operar' ? '<b>no se abre</b>' : 'normal'}. Las abiertas no cambian de dirección; un cambio de TP/SL les llega intercambiado a las invertidas.`;
@@ -7026,7 +7425,7 @@ function render(d) {
       <div class="hint">${esc(b.hint)}</div>
       <div class="kv">
         ${isF ? `<div>Funding<b>≥ ±${fc.min_pct}%</b></div><div>Entra / sale<b>−${fc.open_before_s} s / +${fc.close_after_s} s · ${fc.notional} USDT</b></div>`
-        : isR ? `<div>Salida<b>${n === 'ratio_tp' ? 'solo TP ratio' : tpsl(xc)}</b></div><div>${n === 'ratio_rev' ? 'Venganza' : 'Ratio ↓ SHORT / ↑ LONG'}<b>${n === 'ratio_rev' ? ((r.rev || {}).revenge ? `ON ×${r.rev.rev_mult} · ${r.revenge_count || 0} disparadas` : 'OFF') : rc.drop_min_pct + '–' + rc.drop_max_pct + '%'}</b></div>`
+        : isR ? `<div>Salida<b>${exitText(d, n, xc)}</b></div><div>${n === 'ratio_rev' ? 'Venganza' : 'Ratio ↓ SHORT / ↑ LONG'}<b>${n === 'ratio_rev' ? ((r.rev || {}).revenge ? `ON ×${r.rev.rev_mult} · ${r.revenge_count || 0} disparadas` : 'OFF') : rc.drop_min_pct + '–' + rc.drop_max_pct + '%'}</b></div>`
               : `<div>Señal<b>±${bc.threshold_pct}%</b></div><div>${xk}<b>${bc.tp_pct}%</b></div>`}
         <div>Bloqueados<b class="${bl ? 'neg' : ''}">${bl || '—'}</b></div>
         <div>Abiertas<b>${b.positions.length}</b></div><div>Señales / entradas<b>${b.signal_count} / ${b.opened_count}</b></div><div>Cerradas<b>${b.closed_count} (${b.wins} gan.)</b></div>
@@ -7128,6 +7527,17 @@ function render(d) {
   tickCountdowns();
   const rv = r.rev || {};
   q('r3Sum').textContent = `${tpsl(rv)} · venganza ${rv.revenge ? 'ON ×' + rv.rev_mult : 'OFF'}`;
+  const nvc = r.nv || {}, drc = r.dir || {};
+  q('r4Sum').textContent = nvText(nvc); q('r5Sum').textContent = dirText(drc);
+  q('r4State').innerHTML = stateOf('ratio_nv'); q('r5State').innerHTML = stateOf('ratio_dir');
+  for (const k of NVKEYS) q('nvCur_' + k).textContent = `(ahora ${nvc[k] > 0 ? nvc[k] + '%' : 'apagado'})`;
+  for (const k of DIRKEYS) { const w = (drc.tp_sl || {})[k] || {}; q('dirCur_' + k).textContent = `(ahora ${w.tp}/${w.sl})`; }
+  for (const [n, c] of [['ratio_nv', nvc], ['ratio_dir', drc]]) {
+    const bx = q('xBtnExit_' + n);
+    bx.dataset.on = c.ratio_exit ? '1' : '';
+    bx.textContent = c.ratio_exit ? 'TP por ratio activo · desactivar' : 'TP por ratio desactivado · activar';
+    bx.className = 'small ' + (c.ratio_exit ? 'ok' : 'ghost');
+  }
   q('rvCurTp').textContent = `(ahora ${rv.tp_pct > 0 ? '+' + rv.tp_pct + '%' : 'apagado'})`;
   q('rvCurSl').textContent = `(ahora ${rv.sl_pct > 0 ? '−' + rv.sl_pct + '%' : 'apagado'})`;
   const bre = q('rvBtnExit');
@@ -7138,16 +7548,19 @@ function render(d) {
   sw.dataset.on = rv.revenge ? '1' : ''; sw.classList.toggle('on', !!rv.revenge);
   q('revState').className = 'st ' + (rv.revenge ? 'on' : 'off'); q('revState').textContent = rv.revenge ? 'ON' : 'OFF';
   q('revMultSeg').innerHTML = seg([1, 2, 3, 4, 10].map(m => [m, '×' + m]), rv.rev_mult, 'rev-mult');
-  q('revSlSeg').innerHTML = seg([50, 100, 120, 150].map(m => [m, m + '%']), rv.rev_sl_pct, 'rev-sl');
   q('revDirSeg').innerHTML = seg([['opposite', 'Contraria'], ['same', 'Misma']], rv.rev_dir, 'rev-dir');
   const revBox = q('revBox');
   if (!revBox.contains(document.activeElement)) {
-    q('revMult').value = rv.rev_mult; q('revRecover').value = rv.rev_recover_pct; q('revSl').value = rv.rev_sl_pct;
+    q('revMult').value = rv.rev_mult;
   }
+  if (!revExitDirty && !revExitSaving) renderRevExitInputs(rv);
   if (rv.rev_mult) {
-    const loss = c.notional * (rv.sl_pct > 0 ? rv.sl_pct : 5) / 100, tpU = loss * rv.rev_recover_pct / 100, slU = loss * rv.rev_mult * rv.rev_sl_pct / 100;
+    const loss = c.notional * (rv.sl_pct > 0 ? rv.sl_pct : 5) / 100;
+    const tpU = rv.rev_tp_mode === 'usdt' ? rv.rev_tp_usdt : loss * rv.rev_recover_pct / 100;
+    const slU = rv.rev_sl_mode === 'usdt' ? rv.rev_sl_usdt : loss * rv.rev_mult * rv.rev_sl_pct / 100;
     q('revNote').innerHTML = `Si una operación de este bot cierra en pérdida (SL, TP por ratio, cierre manual…), abre un trade de venganza en la dirección <b>${rv.rev_dir === 'opposite' ? 'contraria' : 'misma'}</b> con el notional cerrado <b>×${rv.rev_mult}</b>. `
-      + `TP = ${rv.rev_recover_pct}% de la pérdida; SL = ${rv.rev_sl_pct}% de (pérdida × ${rv.rev_mult}). Ejemplo: pérdida −${loss.toFixed(2)} → TP +${tpU.toFixed(2)} · SL −${slU.toFixed(2)} USD. `
+      + `Configuración guardada: TP = ${revTpText(rv)}; SL = ${revSlText(rv)}. Ejemplo estimado: pérdida −${loss.toFixed(2)} → TP +${tpU.toFixed(2)} · SL −${slU.toFixed(2)} USDT netos. `
+      + `Las venganzas ya abiertas mantienen sus salidas; los precios reales pueden variar por ejecución y comisiones. `
       + `Si la venganza pierde, no se encadena otra. No se dispara con el objetivo global ni con «Cerrar todas».`;
   }
   q('rtCurW').textContent = `(ahora ${rc.watch_min_pct}%)`;
@@ -7155,7 +7568,7 @@ function render(d) {
   q('rtCurMax').textContent = `(ahora ${rc.drop_max_pct}%)`;
   q('rtCurTp').textContent = `(ahora ${rc.tp_pct > 0 ? '+' + rc.tp_pct + '%' : 'apagado'})`;
   q('rtCurSl').textContent = `(ahora ${rc.sl_pct > 0 ? '−' + rc.sl_pct + '%' : 'apagado'})`;
-  for (const zn of ['ratio', 'ratio_rev']) renderZone(zn, (r.zones || {})[zn] || {}, zn === 'ratio' ? rc : rv);
+  for (const zn of ['ratio', 'ratio_rev', 'ratio_nv', 'ratio_dir']) renderZone(zn, (r.zones || {})[zn] || {}, zn === 'ratio' ? rc : zn === 'ratio_rev' ? rv : exitOf(d, zn), d);
   const be = q('rtBtnExit');
   be.dataset.on = rc.ratio_exit ? '1' : '';
   be.textContent = rc.ratio_exit ? 'TP por ratio activo · desactivar' : 'TP por ratio desactivado · activar';
@@ -7333,7 +7746,34 @@ async function revPost(body, okMsg, box = 'revMsg') {
   } catch (e) { q(box).innerHTML = `<span class="neg">${esc(e)}</span>`; }
   finally { refresh(); }
 }
-const revMsg = r => `Venganza ${r.revenge ? 'ON' : 'OFF'} · ×${r.rev_mult} · TP ${r.rev_recover_pct}% de la pérdida · SL ${r.rev_sl_pct}% · ${r.rev_dir === 'opposite' ? 'contraria' : 'misma dirección'}`;
+async function xPost(engine, body, okMsg) {
+  q('rtMsg').textContent = 'Guardando…';
+  try {
+    const r = await post('/api/ratio', {engine, ...body});
+    q('rtMsg').innerHTML = r.ok ? `<span class="pos">Guardado.</span> ${okMsg(r)}` : `<span class="neg">${esc(r.error)}</span>`;
+    if (!r.ok) alert(r.error);
+    return r.ok;
+  } catch (e) { q('rtMsg').innerHTML = `<span class="neg">${esc(e)}</span>`; }
+  finally { refresh(); }
+}
+const revTpText = r => r.rev_tp_mode === 'usdt' ? `${r.rev_tp_usdt} USDT fijos` : `${r.rev_recover_pct}% de la pérdida`;
+const revSlText = r => r.rev_sl_mode === 'usdt' ? `${r.rev_sl_usdt} USDT fijos` : `${r.rev_sl_pct}% de (pérdida × ${r.rev_mult})`;
+const revMsg = r => `Venganza ${r.revenge ? 'ON' : 'OFF'} · ×${r.rev_mult} · TP ${revTpText(r)} · SL ${revSlText(r)} · ${r.rev_dir === 'opposite' ? 'contraria' : 'misma dirección'}`;
+function revExitVisibility() {
+  for (const [mode, pctBox, usdBox] of [['revTpMode', 'revTpPctBox', 'revTpUsdBox'], ['revSlMode', 'revSlPctBox', 'revSlUsdBox']]) {
+    const fixed = q(mode).value === 'usdt';
+    q(pctBox).hidden = fixed; q(usdBox).hidden = !fixed;
+    q(pctBox).querySelector('input').disabled = fixed;
+    q(usdBox).querySelector('input').disabled = !fixed;
+  }
+}
+function renderRevExitInputs(rv) {
+  if (!rv || rv.rev_mult == null) return;
+  q('revTpMode').value = rv.rev_tp_mode || 'pct'; q('revSlMode').value = rv.rev_sl_mode || 'pct';
+  q('revRecover').value = rv.rev_recover_pct; q('revSl').value = rv.rev_sl_pct;
+  q('revTpUsdt').value = rv.rev_tp_usdt ?? 6; q('revSlUsdt').value = rv.rev_sl_usdt ?? 6;
+  revExitVisibility();
+}
 async function closeAll(engine) {
   const n = engine ? last.engines[engine].positions.length : last.global.open_count;
   const who = engine ? `del ${last.engines[engine].label}` : 'de todos los bots';
@@ -7378,6 +7818,7 @@ const ACTIONS = {
   },
   indUse(b) { glb({[b.dataset.key]: !b.dataset.on}, '/api/indicators', 'rtMsg', indText); },
   ratioExit(b) { ratioPost({ratio_exit: !b.dataset.on}, r => `TP por ratio ${r.ratio_exit ? 'activado' : 'desactivado'}`); },
+  xRatioExit(b) { xPost(b.dataset.eng, {ratio_exit: !b.dataset.on}, r => `TP por ratio ${r.ratio_exit ? 'activado' : 'desactivado'} en ${SHORT_LABEL[b.dataset.eng]}`); },
   revRatioExit(b) { revPost({ratio_exit: !b.dataset.on}, r => `TP por ratio ${r.ratio_exit ? 'activado' : 'desactivado'} en el bot ratio + venganza`, 'rtMsg'); },
   zoneToggle(b) {
     const on = !b.dataset.on;
@@ -7413,7 +7854,6 @@ document.addEventListener('click', async ev => {
   if (ds.eng && !ds.block) { cur = ds.eng; store.set('botkline_engine', cur); return refresh(); }
   if (ds.ev) { evEngine = ds.ev; store.set('botkline_evengine', evEngine); return refresh(); }
   if (ds.revMult) return revPost({rev_mult: +ds.revMult}, revMsg);
-  if (ds.revSl) return revPost({rev_sl_pct: +ds.revSl}, revMsg);
   if (ds.revDir) return revPost({rev_dir: ds.revDir}, revMsg);
   if (ds.zhigh) { const [zn, mode] = ds.zhigh.split(':'); return zonePost(zn, {zona_alta_modo: mode}, zoneMsg); }
   if (ds.pause) {
@@ -7449,7 +7889,7 @@ document.addEventListener('submit', async ev => {
   refresh();
 });
 
-for (const zn of ['ratio', 'ratio_rev']) q('zForm_' + zn).addEventListener('submit', async ev => {
+for (const zn of ['ratio', 'ratio_rev', 'ratio_nv', 'ratio_dir']) q('zForm_' + zn).addEventListener('submit', async ev => {
   ev.preventDefault();
   const f = ev.target;
   if (await zonePost(zn, {limite_invertir: f.limite_invertir.value, limite_normal: f.limite_normal.value}, zoneMsg)) f.reset();
@@ -7468,6 +7908,21 @@ q('rtExitForm').addEventListener('submit', async ev => {
     q('rtTp').value = ''; q('rtSl').value = '';
   }
 });
+q('nvForm').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const f = ev.target, body = {};
+  for (const k of NVKEYS) if (f.elements[k].value !== '') body[k] = f.elements[k].value;
+  if (await xPost('ratio_nv', body, r => nvText(r))) f.reset();
+});
+q('dirForm').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const f = ev.target, tp_sl = {};
+  for (const k of DIRKEYS) for (const fld of ['tp', 'sl']) {
+    const v = f.elements[k + '_' + fld].value;
+    if (v !== '') (tp_sl[k] = tp_sl[k] || {})[fld] = v;
+  }
+  if (await xPost('ratio_dir', {tp_sl}, r => dirText(r))) f.reset();
+});
 q('rvExitForm').addEventListener('submit', async ev => {
   ev.preventDefault();
   if (await revPost({tp_pct: q('rvTp').value, sl_pct: q('rvSl').value},
@@ -7475,9 +7930,39 @@ q('rvExitForm').addEventListener('submit', async ev => {
     q('rvTp').value = ''; q('rvSl').value = '';
   }
 });
-for (const [id, key] of [['revMult', 'rev_mult'], ['revRecover', 'rev_recover_pct'], ['revSl', 'rev_sl_pct']]) {
-  q(id).addEventListener('change', ev => { if (ev.target.value) revPost({[key]: ev.target.value}, revMsg).then(() => ev.target.blur()); });
+q('revMult').addEventListener('change', ev => { if (ev.target.value) revPost({rev_mult: ev.target.value}, revMsg).then(() => ev.target.blur()); });
+const revExitForm = q('revExitForm');
+function markRevExitDirty() {
+  revExitDirty = true; revExitVisibility(); q('revDraftNote').textContent = 'Cambios sin guardar';
 }
+revExitForm.addEventListener('input', markRevExitDirty);
+revExitForm.addEventListener('change', markRevExitDirty);
+q('revReset').addEventListener('click', () => {
+  if (revExitSaving) return;
+  revExitDirty = false; renderRevExitInputs(last?.ratio?.rev); q('revDraftNote').textContent = '';
+});
+revExitForm.addEventListener('submit', async ev => {
+  ev.preventDefault();
+  if (revExitSaving) return;
+  const tpMode = q('revTpMode').value, slMode = q('revSlMode').value;
+  const tpId = tpMode === 'usdt' ? 'revTpUsdt' : 'revRecover', slId = slMode === 'usdt' ? 'revSlUsdt' : 'revSl';
+  const body = {rev_tp_mode: tpMode, rev_sl_mode: slMode,
+    [tpMode === 'usdt' ? 'rev_tp_usdt' : 'rev_recover_pct']: q(tpId).value,
+    [slMode === 'usdt' ? 'rev_sl_usdt' : 'rev_sl_pct']: q(slId).value};
+  if (!body[tpMode === 'usdt' ? 'rev_tp_usdt' : 'rev_recover_pct'] || !body[slMode === 'usdt' ? 'rev_sl_usdt' : 'rev_sl_pct']) {
+    q('revDraftNote').textContent = 'Introduce ambos objetivos'; return;
+  }
+  revExitSaving = true;
+  for (const el of revExitForm.elements) el.disabled = true;
+  try {
+    if (await revPost(body, revMsg)) { revExitDirty = false; q('revDraftNote').textContent = ''; }
+  } finally {
+    revExitSaving = false;
+    for (const el of revExitForm.elements) el.disabled = false;
+    revExitVisibility(); refresh();
+  }
+});
+revExitVisibility();
 q('fdRescan').addEventListener('click', async () => {
   const btn = q('fdRescan'), msg = q('fdRescanMsg');
   btn.disabled = true; msg.textContent = 'Explorando todos los pares…';

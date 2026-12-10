@@ -128,6 +128,12 @@ def _bot_sin_red(tmp_path, monkeypatch):
     bot.min_hold_s = 0.0                       # las pruebas de la demora la ponen a mano
     for z in bot.zone_cfg.values():            # filtro de zonas apagado: sus pruebas lo encienden a mano
         z["filtro_ratio_activo"] = False
+    # Entorno de las pruebas de los tres bots de ratio originales: ratio_nv y ratio_dir pausados (sus
+    # pruebas los encienden), ratio_tp operando y el TP RSI/VWAP apagado salvo que la prueba lo encienda.
+    for n in (st.ENGINE_RATIO_NV, st.ENGINE_RATIO_DIR):
+        bot.engines[n].paused = True
+    bot.engines[st.ENGINE_RATIO_TP].paused = False
+    bot.ind_cfg["enabled"] = {n: False for n in st.RATIO_ENGINES}
 
     def sin_red(*a, **k):
         raise RuntimeError("sin red en las pruebas")
@@ -137,8 +143,10 @@ def _bot_sin_red(tmp_path, monkeypatch):
     return bot
 
 
-def test_los_tres_bots_de_ratio_abren_con_la_misma_senal(tmp_path, monkeypatch):
+def test_los_cinco_bots_de_ratio_abren_con_la_misma_senal(tmp_path, monkeypatch):
     bot = _bot_sin_red(tmp_path, monkeypatch)
+    for n in st.RATIO_ENGINES:
+        bot.engines[n].paused = False
     now = time.time()
     bot._tick = {"AUSDT": (25.0, 1.0, now)}
     bot._price = lambda sym: 1.0
@@ -146,10 +154,16 @@ def test_los_tres_bots_de_ratio_abren_con_la_misma_senal(tmp_path, monkeypatch):
     bot._on_ratio_points("AUSDT", [(ts - 300_000, 1.18), (ts, 0.86)])
     abiertas = {n: list(bot.engines[n].positions.values()) for n in st.RATIO_ENGINES}
     assert all(len(ps) == 1 and ps[0].direction == st.SHORT for ps in abiertas.values())
-    # El bot "solo TP ratio" no lleva TP/SL de precio; los otros dos sí.
+    # El bot "solo TP ratio" no lleva TP/SL de precio; los otros sí.
     assert abiertas[st.ENGINE_RATIO_TP][0].tp_price == 0 and abiertas[st.ENGINE_RATIO_TP][0].sl_price == 0
-    for name in (st.ENGINE_RATIO, st.ENGINE_RATIO_REV):
+    for name in (st.ENGINE_RATIO, st.ENGINE_RATIO_REV, st.ENGINE_RATIO_NV, st.ENGINE_RATIO_DIR):
         assert abiertas[name][0].tp_price > 0 and abiertas[name][0].sl_price > 0
+    # ratio_nv: TP/SL de las NORMALES; ratio_dir: los de NORMAL_SHORT.
+    nv, dr = abiertas[st.ENGINE_RATIO_NV][0], abiertas[st.ENGINE_RATIO_DIR][0]
+    assert (nv.tp_pct_aplicado, nv.sl_pct_aplicado) == (bot.nv_cfg["tp_normal"], bot.nv_cfg["sl_normal"])
+    row = bot.dir_cfg["tp_sl"]["NORMAL_SHORT"]
+    assert (dr.tp_pct_aplicado, dr.sl_pct_aplicado) == (row["tp"], row["sl"])
+    assert dr.sl_price == pytest.approx(1.0 * (1 + row["sl"] / 100))
 
 
 def test_la_venganza_recupera_la_perdida_y_no_se_encadena(tmp_path, monkeypatch):

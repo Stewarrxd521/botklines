@@ -15,7 +15,7 @@ def _bot(tmp_path, monkeypatch, filtro=True, enviados=None, **zona):
     bot.rev_cfg.update(tp_pct=10.0, sl_pct=5.0, ratio_exit=True, revenge=False)
     for n in st.ZONE_ENGINES:
         bot.zone_cfg[n] = st.load_zone_cfg({"filtro_ratio_activo": filtro, **zona})
-    for n in (st.ENGINE_RATIO_TP, st.ENGINE_RATIO_REV):
+    for n in (st.ENGINE_RATIO_TP, st.ENGINE_RATIO_REV, st.ENGINE_RATIO_NV, st.ENGINE_RATIO_DIR):
         bot.engines[n].paused = True                    # salvo que la prueba lo pida, solo el bot ratio TP/SL
     for e in bot.engines.values():
         e.blocked = {st.LONG: False, st.SHORT: False}
@@ -226,3 +226,55 @@ def test_api_de_zonas(tmp_path, monkeypatch):
     assert r.status_code == 200 and r.get_json()["filtro_ratio_activo"] is False
     assert bot.zone_cfg[st.ENGINE_RATIO_REV]["limite_normal"] == 2.5
     assert c.post("/api/ratio_zones", json={"engine": "ratio", "zona_alta_modo": "x"}).status_code == 400
+
+
+# ── Bots ratio_nv (normal/invertida) y ratio_dir (modo × dirección) ──────────
+
+def _solo(bot, name):
+    for n in st.RATIO_ENGINES:
+        bot.engines[n].paused = n != name
+
+
+def test_ratio_nv_usa_su_tp_sl_de_invertida_sin_intercambiar(tmp_path, monkeypatch):
+    bot = _bot(tmp_path, monkeypatch)
+    _solo(bot, st.ENGINE_RATIO_NV)
+    bot.nv_cfg.update(tp_normal=10.0, sl_normal=2.7, tp_invertido=4.9, sl_invertido=6.9)
+    _senal(bot, st.LONG, 1.10)                                   # zona INVERTIR: abre SHORT
+    (p,) = _abiertas(bot, st.ENGINE_RATIO_NV)
+    assert p.inverted and p.direction == st.SHORT
+    assert (p.tp_pct_aplicado, p.sl_pct_aplicado) == (4.9, 6.9)
+    assert p.tp_price == pytest.approx(100 * (1 - 0.049)) and p.sl_price == pytest.approx(100 * (1 + 0.069))
+    _senal(bot, st.SHORT, 1.6, ts=int(time.time() * 1000) + 300_000)   # zona NORMAL: SHORT normal
+    normal = [x for x in _abiertas(bot, st.ENGINE_RATIO_NV) if not x.inverted]
+    assert normal == [] or (normal[0].tp_pct_aplicado, normal[0].sl_pct_aplicado) == (10.0, 2.7)
+    # En caliente: solo cambia la invertida y se aplica a la abierta.
+    bot.set_nv_config(sl_invertido=5.0)
+    assert p.sl_pct_aplicado == 5.0 and p.sl_price == pytest.approx(105.0)
+    with pytest.raises(ValueError):
+        bot.set_nv_config(sl_normal=100)
+
+
+def test_ratio_dir_usa_la_fila_de_su_modo_y_direccion_real(tmp_path, monkeypatch):
+    bot = _bot(tmp_path, monkeypatch)
+    _solo(bot, st.ENGINE_RATIO_DIR)
+    _senal(bot, st.LONG, 1.10)                                   # señal LONG invertida → SHORT real
+    (p,) = _abiertas(bot, st.ENGINE_RATIO_DIR)
+    row = bot.dir_cfg["tp_sl"]["INVERTIDA_SHORT"]
+    assert p.inverted and p.direction == st.SHORT
+    assert (p.tp_pct_aplicado, p.sl_pct_aplicado) == (row["tp"], row["sl"])
+    bot.set_dir_config(tp_sl={"INVERTIDA_SHORT": {"sl": 3.0}, "NORMAL_LONG": {"tp": 7}})
+    assert p.sl_pct_aplicado == 3.0 and p.sl_price == pytest.approx(103.0)
+    assert bot.dir_cfg["tp_sl"]["NORMAL_LONG"]["tp"] == 7
+    with pytest.raises(ValueError):
+        bot.set_dir_config(tp_sl={"OTRA": {"tp": 1}})
+
+
+def test_api_ratio_configura_nv_y_dir(tmp_path, monkeypatch):
+    bot = _bot(tmp_path, monkeypatch)
+    monkeypatch.setattr(st, "bot", bot)
+    c = st.app.test_client()
+    r = c.post("/api/ratio", json={"engine": "ratio_nv", "tp_normal": 8, "ratio_exit": False}).get_json()
+    assert r["ok"] and r["tp_normal"] == 8 and r["ratio_exit"] is False
+    r = c.post("/api/ratio", json={"engine": "ratio_dir", "tp_sl": {"NORMAL_SHORT": {"tp": 9, "sl": 2}}}).get_json()
+    assert r["ok"] and r["tp_sl"]["NORMAL_SHORT"] == {"tp": 9.0, "sl": 2.0}
+    assert c.post("/api/ratio", json={"engine": "ratio_dir", "tp_sl": {"NORMAL_SHORT": {"sl": 150}}}).status_code == 400
