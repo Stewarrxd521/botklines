@@ -136,15 +136,19 @@ class UpstashRedis:
 
 
 def dedupe_trades(rows: List[dict]) -> List[dict]:
-    """Quita filas repetidas del historial (un reintento ambiguo puede repetir un envío)."""
-    seen, out = set(), []
+    """Quita filas repetidas del historial (un reintento ambiguo puede repetir un envío). Una fila
+    reenviada después con más datos (p. ej. la señal de apertura que llegó tras el cierre) reemplaza
+    a la anterior en su mismo sitio: gana la última versión."""
+    seen: dict = {}
+    out: List[dict] = []
     for r in rows:
         if not isinstance(r, dict):
             continue
         key = (r.get("trade_id"), r.get("closed_at_ts"))
         if key in seen:
+            out[seen[key]] = r
             continue
-        seen.add(key)
+        seen[key] = len(out)
         out.append(r)
     return out
 

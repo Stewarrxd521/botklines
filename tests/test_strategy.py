@@ -1006,7 +1006,7 @@ def test_la_senal_de_apertura_viaja_con_la_posicion_y_sale_en_el_csv(tmp_path, m
     lanzadas = []
     bot.loop, bot.running = object(), True                    # loop "falso": la tarea se lanza a mano
     bot._on_loop = lambda: True
-    bot._start_signal_fetch = lambda sym, px, ts: lanzadas.append((sym, px, ts))
+    bot._start_signal_fetch = lambda sym: lanzadas.append(sym)
     # Abren los tres bots de ratio con la misma señal: UNA sola petición de velas para el par.
     for name in st.RATIO_ENGINES:
         bot._ratio_open(bot.engines[name], "AUSDT", st.SHORT, (0, 1.30), (int(time.time() * 1000), 1.0),
@@ -1014,21 +1014,31 @@ def test_la_senal_de_apertura_viaja_con_la_posicion_y_sale_en_el_csv(tmp_path, m
     pos = [p for n in st.RATIO_ENGINES for p in bot.engines[n].positions.values()]
     assert len(pos) == 3 and all(p.senal_pct_24h == 23.5 for p in pos)
     assert len(lanzadas) == 1 and len(bot._sig_wait["AUSDT"]) == 3
-    # Una de ellas cierra antes de que lleguen las velas: su fila del historial también se completa.
+    # Una de ellas cierra antes de que lleguen las velas y su fila ya se guardó: se completa y se reenvía.
     bot._close(pos[0].trade_id, 1.0, "MANUAL")
-    sym, px, ts = lanzadas[0]
+    reenviadas = []
+    bot.store.peek_trades = lambda: []                         # ya salió hacia Upstash
+    bot.store.append_trade = lambda rec: reenviadas.append(rec)
+    # Otra señal en el mismo par llega con la petición en curso: comparte las velas pero usa SU precio.
+    otra = st.Position(trade_id=99, symbol="AUSDT", direction=st.LONG, entry_price=1.1, qty=5, notional=5.5,
+                       tp_price=0, signal_pct=3, candle_open=1, candle_close=1.1, candle_time=0,
+                       strategy=st.ENGINE_RATIO, signal_price=1.1)
+    bot._capture_entry_signal(otra)
+    assert len(lanzadas) == 1 and len(bot._sig_wait["AUSDT"]) == 4
+    sym = lanzadas[0]
     rows, src = bot._fetch_signal_klines(sym)
     assert src == "Binance futuros" and pedidas[0][0] == "/fapi/v1/klines" and pedidas[0][1]["interval"] == "1m"
     assert pedidas[0][1]["limit"] < 500                        # peso 2
-    bot._apply_entry_signal(sym, st.entry_signal_stats(rows, px, ts * 1000, 14), src)
+    bot._apply_entry_signal(sym, rows, src)
     assert "AUSDT" not in bot._sig_wait
+    assert otra.senal_pct_1h > pos[1].senal_pct_1h + 9          # 1,1 frente a 1,0: +10 % más
+    assert [r["trade_id"] for r in reenviadas] == [pos[0].trade_id] and reenviadas[0]["senal_fuente"] == src
     assert pos[1].senal_pct_1h is not None and pos[1].senal_rsi == 100.0 and pos[1].senal_fuente == src
     rec = next(r for e in bot.engines.values() for r in e.closed_trades if r["trade_id"] == pos[0].trade_id)
     assert rec["senal_pct_4h"] is not None and rec["senal_fuente"] == "Binance futuros"
     # Sobrevive a un reinicio: los campos son de la posición (se guardan con asdict).
     assert st.Position(**st.asdict(pos[1])).senal_pct_1h == pos[1].senal_pct_1h
     # CSV: la señal agrupada al final.
-    bot.store.peek_trades = lambda: []
     monkeypatch.setattr(st, "bot", bot)
     st.app.config["TESTING"] = True
     body = st.app.test_client().get("/api/trades.csv").get_data(as_text=True)
@@ -1043,3 +1053,18 @@ def test_senal_sin_binance_usa_otro_exchange_de_futuros(tmp_path, monkeypatch):
     bot._alt_klines = lambda ex, sym, n: [[0, 1, 1, 1, 1, 1, 59_999]] if ex == "kucoin" else (_ for _ in ()).throw(LookupError("no"))
     rows, src = bot._fetch_signal_klines("AUSDT")
     assert src == "KuCoin futuros"
+
+
+def test_senal_de_otro_exchange_reescala_los_prefijos_1000(tmp_path, monkeypatch):
+    rows = _velas_1m(time.time() * 1000, 300, lambda i: 0.00001)        # PEPE plano en otro exchange
+    assert st.KlineBot._scaled_signal_price(rows, 0.01, "MEXC futuros") == pytest.approx(0.00001)
+    assert st.KlineBot._scaled_signal_price(rows, 0.01, "Binance futuros") == 0.01
+    s = st.entry_signal_stats(rows, st.KlineBot._scaled_signal_price(rows, 0.01, "MEXC futuros"), time.time() * 1000)
+    assert abs(s["senal_pct_4h"]) < 1e-6
+
+
+def test_historial_reenviado_gana_la_ultima_version():
+    from state_store import dedupe_trades
+    a, b = {"trade_id": 1, "closed_at_ts": 5}, {"trade_id": 2, "closed_at_ts": 6}
+    out = dedupe_trades([a, b, dict(a, senal_rsi=70.0), dict(b)])
+    assert [r["trade_id"] for r in out] == [1, 2] and out[0]["senal_rsi"] == 70.0

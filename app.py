@@ -77,6 +77,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import http.client
 import os
 import queue
@@ -1586,8 +1587,8 @@ class KlineBot:
         self._ind_src: Dict[str, str] = {}            # símbolo → exchange de sus velas (binance | bybit)
         self.rx_alt_bytes = 0                          # REST a otros exchanges (velas)
         self._alt_sym: Dict[Tuple[str, str], str] = {}        # (exchange, par) → nombre allí
-        # Señal de apertura (velas 1m de futuros): posiciones esperando sus datos, por par.
-        self._sig_wait: Dict[str, List[Position]] = {}
+        # Señal de apertura (velas 1m de futuros): (posición, precio y momento de SU señal) esperando, por par.
+        self._sig_wait: Dict[str, List[Tuple[Position, float, float]]] = {}
         self._alt_missing: Dict[Tuple[str, str], float] = {}  # (exchange, par) sin velas → cuándo se vio                # símbolos con carga REST programada o en curso
         self.ind_seeds = 0
         self.ind_hits = 0
@@ -3776,19 +3777,18 @@ class KlineBot:
         if not ENTRY_SIGNAL_STATS or pos.revenge or loop is None or not self.running:
             return
         first = pos.symbol not in self._sig_wait
-        self._sig_wait.setdefault(pos.symbol, []).append(pos)
+        self._sig_wait.setdefault(pos.symbol, []).append((pos, pos.signal_price or pos.entry_price, time.time()))
         if first:
             if self._on_loop():
-                self._start_signal_fetch(pos.symbol, pos.signal_price or pos.entry_price, time.time())
+                self._start_signal_fetch(pos.symbol)
             else:
-                loop.call_soon_threadsafe(self._start_signal_fetch, pos.symbol,
-                                          pos.signal_price or pos.entry_price, time.time())
+                loop.call_soon_threadsafe(self._start_signal_fetch, pos.symbol)
 
-    def _start_signal_fetch(self, sym: str, price: float, ts: float) -> None:
-        self._bg_tasks.add(t := self.loop.create_task(self._entry_signal_task(sym, price, ts)))
+    def _start_signal_fetch(self, sym: str) -> None:
+        self._bg_tasks.add(t := self.loop.create_task(self._entry_signal_task(sym)))
         t.add_done_callback(self._bg_tasks.discard)
 
-    async def _entry_signal_task(self, sym: str, price: float, ts: float) -> None:
+    async def _entry_signal_task(self, sym: str) -> None:
         for attempt in range(2):
             try:
                 rows, src = await asyncio.to_thread(self._fetch_signal_klines, sym)
@@ -3799,7 +3799,7 @@ class KlineBot:
                     self.log(f"[señal] {sym}: sin velas para la señal de apertura ({exc}); queda sin 1h/4h/RSI")
                     return
                 await asyncio.sleep(ENTRY_SIGNAL_RETRY_S)
-        self._apply_entry_signal(sym, entry_signal_stats(rows, price, ts * 1000, self.ind_cfg["rsi_period"]), src)
+        self._apply_entry_signal(sym, rows, src)
 
     def _fetch_signal_klines(self, sym: str) -> Tuple[list, str]:
         """Últimas velas 1m de FUTUROS (4 h + calentamiento del RSI): Binance USDⓈ-M en una sola petición
@@ -3823,27 +3823,51 @@ class KlineBot:
                 errors.append(f"{EX_LABEL[ex]}: {exc}")
         raise RuntimeError(" · ".join(errors))
 
-    def _apply_entry_signal(self, sym: str, stats: dict, src: str) -> None:
-        """Pone la señal en las posiciones que la esperaban; si alguna ya cerró, también en su fila del
-        historial (la misma que se guarda y sale en el CSV)."""
+    @staticmethod
+    def _scaled_signal_price(rows: list, price: float, src: str) -> float:
+        """Precio de la señal en la escala de las velas. Otro exchange puede listar "1000PEPE" como "PEPE"
+        (×1000 más barato): se divide por la potencia de 10 que separa ambos precios."""
+        if src.startswith("Binance") or not rows or price <= 0:
+            return price
+        try:
+            last = float(rows[-1][4])
+        except (TypeError, ValueError, IndexError):
+            return price
+        if last <= 0:
+            return price
+        return price / 10.0 ** round(math.log10(price / last))
+
+    def _apply_entry_signal(self, sym: str, rows: list, src: str) -> None:
+        """Calcula la señal de CADA posición que la esperaba (su precio y su momento) con las mismas velas;
+        si alguna ya cerró, completa su fila del historial y la vuelve a guardar (gana la última versión)."""
         waiting = self._sig_wait.pop(sym, [])
         if not waiting:
             return
-        ids = {p.trade_id for p in waiting}
+        period = self.ind_cfg["rsi_period"]
+        done = {}
+        for p, px, ts in waiting:
+            done[p.trade_id] = (p, entry_signal_stats(rows, self._scaled_signal_price(rows, px, src), ts * 1000, period))
+        resave = []
         with self.lock:
-            for p in waiting:
+            for p, stats in done.values():
                 for k, v in stats.items():
                     setattr(p, k, v)
                 p.senal_fuente = src
+            pending = self.store.peek_trades()
             for eng in self.engines.values():
                 for rec in eng.closed_trades[:50]:
-                    if rec.get("trade_id") in ids and not rec.get("senal_fuente"):
-                        rec.update(stats, senal_fuente=src)
+                    hit = done.get(rec.get("trade_id"))
+                    if hit and not rec.get("senal_fuente"):
+                        rec.update(hit[1], senal_fuente=src)
+                        if not any(t is rec for t in pending):
+                            resave.append(rec)      # ya se guardó sin la señal: se reenvía completa
+            for rec in resave:
+                self.store.append_trade(dict(rec))
         self.store.mark_dirty(False)
         fmt = lambda v: "—" if v is None else f"{v:+.2f}%"   # noqa: E731
-        self.log(f"[señal] {sym}: 5m {fmt(stats.get('senal_pct_5m'))} · 1h {fmt(stats.get('senal_pct_1h'))} · "
-                 f"4h {fmt(stats.get('senal_pct_4h'))} · RSI {stats.get('senal_rsi') if stats.get('senal_rsi') is not None else '—'} "
-                 f"({src}) → trade {', '.join(f'#{i}' for i in sorted(ids))}")
+        for tid, (p, st_) in sorted(done.items()):
+            self.log(f"[señal] {sym} #{tid}: 5m {fmt(st_.get('senal_pct_5m'))} · 1h {fmt(st_.get('senal_pct_1h'))} · "
+                     f"4h {fmt(st_.get('senal_pct_4h'))} · RSI {st_.get('senal_rsi') if st_.get('senal_rsi') is not None else '—'} ({src})")
 
     # ── Velas de otros exchanges (Bybit linear, KuCoin futuros, MEXC futuros) ──
 
