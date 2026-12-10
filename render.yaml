@@ -39,7 +39,7 @@ services:
       - key: MAX_OPEN_POSITIONS
         value: "0"            # límite inicial de posiciones abiertas, los dos bots (0 = sin límite)
       - key: NOTIONAL_USDT
-        value: "5"            # USDT por entrada
+        value: "10"           # USDT por entrada (10: el cierre parcial del 50 % respeta el mínimo de 5 USDT)
       - key: COOLDOWN_SECONDS
         value: "0"            # pausa tras cerrar antes de volver a operar el símbolo
 

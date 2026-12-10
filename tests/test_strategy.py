@@ -128,9 +128,9 @@ def _bot_sin_red(tmp_path, monkeypatch):
     bot.min_hold_s = 0.0                       # las pruebas de la demora la ponen a mano
     for z in bot.zone_cfg.values():            # filtro de zonas apagado: sus pruebas lo encienden a mano
         z["filtro_ratio_activo"] = False
-    # Entorno de las pruebas de los tres bots de ratio originales: ratio_nv y ratio_dir pausados (sus
-    # pruebas los encienden), ratio_tp operando y el TP RSI/VWAP apagado salvo que la prueba lo encienda.
-    for n in (st.ENGINE_RATIO_NV, st.ENGINE_RATIO_DIR):
+    # Entorno de las pruebas de los tres bots de ratio originales: ratio_nv, ratio_dir, ratio_p50 y ratio_be
+    # pausados (sus pruebas los encienden), ratio_tp operando y el TP RSI/VWAP apagado salvo que se encienda.
+    for n in (st.ENGINE_RATIO_NV, st.ENGINE_RATIO_DIR) + st.PARTIAL_ENGINES:
         bot.engines[n].paused = True
     bot.engines[st.ENGINE_RATIO_TP].paused = False
     bot.ind_cfg["enabled"] = {n: False for n in st.RATIO_ENGINES}
@@ -890,8 +890,8 @@ def test_al_abrir_la_venganza_contraria_queda_puesta_en_el_sl(tmp_path, monkeypa
     s = stops[0]
     assert s["direction"] == st.LONG and s["trigger_price"] == pytest.approx(pos.sl_price) == pytest.approx(1.05)
     assert s["trade_id"] == pos.rev_stop_id and s["strategy"] == st.ENGINE_RATIO_REV
-    assert s["quantity"] * 1.05 >= 5.0 * 10 * 0.99                       # notional × 10 al precio del SL
-    loss = -st.net_pnl_usd(1.05, 1.0, 5, st.SHORT, 0.05)
+    assert s["quantity"] * 1.05 >= st.NOTIONAL_USDT * 10 * 0.99           # notional × 10 al precio del SL
+    loss = -st.net_pnl_usd(1.05, 1.0, st.NOTIONAL_USDT, st.SHORT, 0.05)
     assert s["level"] == pytest.approx(-loss, abs=1e-4)
     # TP = 65 % de la pérdida, neto de fees: a ese precio la venganza gana eso.
     gana = st.net_pnl_usd(s["tp"], 1.05, s["quantity"], st.LONG, 0.05)

@@ -57,6 +57,11 @@ Cada uno de estos dos bots tiene su propio filtro, que se enciende, se apaga y s
 - El CSV de trades lleva `zona_ratio`, `direccion_senal` (antes de invertir), `direction` (la abierta), `tp_pct_aplicado`, `sl_pct_aplicado` e `inverted`.
 - **Bot ratio normal/invertido (`ratio_nv`)**: misma entrada que los demás; TP/SL propios para las NORMALES y otros para las INVERTIDAS (no se intercambian), iguales en LONG y SHORT. Por defecto normal +10 % / -2,7 %, invertida +4,9 % / -6,9 %. `POST /api/ratio {"engine": "ratio_nv", "tp_normal", "sl_normal", "tp_invertido", "sl_invertido", "ratio_exit"}`.
 - **Bot ratio por dirección (`ratio_dir`)**: TP/SL por (NORMAL|INVERTIDA) × (LONG|SHORT de la posición abierta). `POST /api/ratio {"engine": "ratio_dir", "tp_sl": {"INVERTIDA_SHORT": {"tp": 4.9, "sl": 8}}}` (parcial: lo que no se manda no cambia). Los dos tienen su filtro de zonas y se aplican en caliente a las abiertas.
+- **Bot ratio + parcial (`ratio_p50`)**: igual que `ratio` (misma entrada, TP +10 % / SL −5 %, TP por ratio, filtro de zonas propio) y además, cuando el precio avanza **+3 %** a favor, cierra el **50 %** de la cantidad. El resto sigue con su TP/SL. Una sola vez por posición.
+- **Bot ratio + parcial + SL a entrada (`ratio_be`)**: igual que `ratio_p50` y, tras el parcial, el SL del resto pasa a la **entrada +0,2 %** a favor (cubre las fees de entrada y salida; `be_offset`, 0 = entrada exacta). Si salta ese SL el cierre sale con motivo `SL_ENTRADA`.
+  - En caliente desde la web o `POST /api/ratio {"engine": "ratio_be", "tp_pct": 10, "sl_pct": 5, "partial_pct": 3, "partial_size": 50, "be_offset": 0.2, "ratio_exit": true}` (todo opcional; `be_offset` solo en `ratio_be`). TP/SL y `be_offset` se aplican a las abiertas; el % del parcial, a las que aún no lo hicieron.
+  - La parte cerrada va al historial y al CSV como un cierre propio con `reason = TP_PARCIAL` y `parcial = True` (mismas columnas de señal). El cierre del resto lleva `parcial_hecho`, `parcial_qty`, `parcial_precio` y `qty_inicial`.
+  - Al executor sale `{"action": "close", "trade_id": …, "quantity": <la mitad>, "partial": true, "reason": "TP_PARCIAL"}` y, si la posición tenía TP en Binance, un `open_tp` con `"quantity"` = lo que queda. **El executor tiene que cerrar solo esa cantidad y mantener abierto el lote de ese `trade_id`** con el resto. La cantidad se redondea hacia abajo al `stepSize`; si no se puede partir, la posición sigue entera.
 - **Señal de apertura** (al final del CSV, para analizar qué señales funcionan): `senal_ratio_previo` → `senal_ratio` y `senal_cambio_pct` (el cambio del ratio que disparó; en los bots de velas, el cuerpo de la vela; en el de funding, la tasa), `senal_pct_24h` (el 24 h con el que se decidió), `senal_pct_5m`, `senal_pct_1h`, `senal_pct_4h` (variación del precio hasta la señal), `senal_rsi` (RSI 1m de Wilder, mismo periodo que el TP RSI/VWAP, al precio de la señal) y `senal_fuente`. Se calculan al abrir con **una** petición de velas 1m de **Binance USDⓈ-M** (`/fapi/v1/klines`, peso 2, ~10 KB) por par, aunque abran varios bots a la vez; si el REST de Binance está vetado, se usa otro exchange de futuros (nunca Coinbase, que es spot). Viajan con la posición (sobreviven a reinicios) y se escriben en la fila del cierre. Vacío = sin dato.
 
 ```bash
@@ -199,7 +204,7 @@ En la web, las pestañas *Bot al cierre* / *Bot en vivo* eligen qué bot se ve y
 2. **Señal**: se mide el cuerpo de la vela, `(cierre o último precio − apertura) / apertura` (al cierre para el bot al cierre; en cada actualización para el bot en vivo).
    - Sube **≥ 3 %** → abre **LONG**.
    - Baja **≥ 3 %** → abre **SHORT**.
-3. **Tamaño**: notional fijo de **5 USDT**. La cantidad se redondea hacia arriba al `stepSize` del par para no quedar por debajo del mínimo de Binance. Los pares que exigen más de 5 USDT, o cuyo `stepSize` obliga a más de 1,5× el notional, se saltan y quedan anotados en la tabla de señales.
+3. **Tamaño**: notional fijo de **10 USDT** (todos los bots de velas y de ratio; antes 5: con 10 el cierre parcial del 50 % sigue por encima del mínimo de 5 USDT de Binance). La cantidad se redondea hacia arriba al `stepSize` del par para no quedar por debajo del mínimo de Binance. Los pares que exigen más de 10 USDT, o cuyo `stepSize` obliga a más de 1,5× el notional, se saltan y quedan anotados en la tabla de señales.
 4. **Varias posiciones por símbolo**: cada señal abre su propia posición aunque ya haya otras abiertas en ese par, en la misma dirección o en la contraria (cada una con su `trade_id`, su TP y su cierre). Solo se evita repetir la señal de una misma vela.
 5. **Salida**: se cierra cuando el precio avanza **2 % o más** a favor desde la entrada (precio en tiempo real de `WS.py`: bookTicker del símbolo + `!markPrice@arr`). **No hay stop loss**; solo cierre manual desde la web.
 
@@ -297,7 +302,8 @@ El cambio aplica a la siguiente señal, sin reiniciar, y se guarda en disco loca
 | `TAKE_PROFIT_PCT` | `2` | Bot al cierre: avance a favor para cerrar. |
 | `LIVE_SIGNAL_THRESHOLD_PCT` | = `SIGNAL_THRESHOLD_PCT` | Bot en vivo: cuerpo de la vela en curso para abrir. |
 | `LIVE_TAKE_PROFIT_PCT` | = `TAKE_PROFIT_PCT` | Bot en vivo: avance a favor para cerrar. |
-| `NOTIONAL_USDT` | `5` | USDT por entrada. |
+| `NOTIONAL_USDT` | `10` | USDT por entrada (velas y ratio; el funding tiene el suyo). |
+| `PARTIAL_PCT` / `PARTIAL_SIZE_PCT` / `BE_OFFSET_PCT` | `3` / `50` / `0.2` | Valores iniciales de `ratio_p50` y `ratio_be`: parcial al +3 %, cierra el 50 %, SL del resto a entrada +0,2 % (solo `ratio_be`). Luego se editan en la web. |
 | `MAX_NOTIONAL_OVER` | `1.5` | Si el redondeo al `stepSize` supera notional × esto, se salta el par. |
 | `INVERT_SIGNALS` | `false` | Arrancar en modo invertido (luego manda el botón de la web). |
 | `FEE_PCT` | `0.05` | Comisión por lado (% del notional) que se resta al PnL. |
