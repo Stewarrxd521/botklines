@@ -6,7 +6,7 @@ Estrategia (común)
   • Velas 1m de TODOS los perpetuos USDT por WebSocket (kline_ws.py, sin REST).
   • Cuerpo de la vela = (cierre o último precio - apertura) / apertura.
       ≥ +umbral (3 %) → abre LONG   |   ≤ -umbral (-3 %) → abre SHORT
-  • Cada entrada usa un notional fijo de NOTIONAL_USDT (5 USDT). Cada señal
+  • Cada entrada usa un notional fijo de NOTIONAL_USDT (10 USDT). Cada señal
     abre su propia posición aunque ya haya otras en el par, en cualquier
     dirección (se identifican por trade_id).
   • Cierre cuando el precio avanza el TP (2 %) o más a favor desde la entrada.
@@ -36,6 +36,9 @@ Bots de ratio de top traders (tres bots con la MISMA entrada y salidas distintas
   "ratio_tp"   → sin TP/SL de precio: sale SOLO cuando el ratio recupera el % que se movió.
   "ratio_nv"   → TP/SL propios: unos para las NORMALES y otros para las INVERTIDAS (sin intercambio).
   "ratio_dir"  → TP/SL propios por (NORMAL|INVERTIDA) × (LONG|SHORT de la posición abierta).
+  "ratio_p50"  → igual que "ratio" + CIERRE PARCIAL: cierra el 50 % al +3 % a favor; el resto sigue con su TP/SL.
+  "ratio_be"   → igual que "ratio_p50" + tras el parcial el SL del resto pasa a la entrada +0,2 % (cubre fees).
+                 Los dos con su TP/SL, % del parcial, tamaño y desfase del SL editables en caliente.
   "ratio_rev"  → TP/SL propios + TRADE DE VENGANZA: cuando una de sus operaciones cierra en
                  pérdida (por SL, TP por ratio, cierre manual…), abre otra en el mismo par con
                  el notional cerrado × REVENGE_MULT para recuperarla. TP y SL en USD netos:
@@ -157,7 +160,8 @@ EXCHANGE_INFO_MAX_BACKOFF_S = float(os.getenv("EXCHANGE_INFO_MAX_BACKOFF_S", "18
 # ── Estrategia ────────────────────────────────────────────────────────────────
 SIGNAL_THRESHOLD_PCT = float(os.getenv("SIGNAL_THRESHOLD_PCT", "3"))    # cuerpo mínimo de la vela
 TAKE_PROFIT_PCT      = float(os.getenv("TAKE_PROFIT_PCT", "2"))         # avance a favor para cerrar
-NOTIONAL_USDT        = float(os.getenv("NOTIONAL_USDT", "5"))           # tamaño de cada entrada
+# 10 USDT: con 5 USDT el cierre parcial del 50 % quedaría por debajo del mínimo de Binance (5 USDT).
+NOTIONAL_USDT        = float(os.getenv("NOTIONAL_USDT", "10"))          # tamaño de cada entrada
 # Si el stepSize obliga a una cantidad mayor que NOTIONAL × esto, el par se salta.
 MAX_NOTIONAL_OVER    = float(os.getenv("MAX_NOTIONAL_OVER", "1.5"))
 # Una vela cuyo cierre llega más tarde que esto (reconexión) no genera señal.
@@ -230,8 +234,9 @@ RATIO_ZONE_INVERT_MAX = float(os.getenv("RATIO_ZONE_INVERT_MAX", "1.3"))
 RATIO_ZONE_NORMAL_MAX = float(os.getenv("RATIO_ZONE_NORMAL_MAX", "2.0"))
 RATIO_ZONE_HIGH_MODE  = os.getenv("RATIO_ZONE_HIGH_MODE", "normal")      # normal | no_operar
 RATIO_ZONE_TP_RATIO_INV = os.getenv("RATIO_ZONE_TP_RATIO_INV", "true").lower() in ("1", "true", "yes")
-ZONE_ENGINES = ("ratio", "ratio_rev", "ratio_nv", "ratio_dir")            # bots con el filtro de zonas
-ZONE_INVERT_BY_ENGINE = {"ratio": 1.31, "ratio_nv": 1.31, "ratio_dir": 1.31}  # límite INVERTIR por defecto (ratio_rev: 1.3)
+ZONE_ENGINES = ("ratio", "ratio_rev", "ratio_nv", "ratio_dir", "ratio_p50", "ratio_be")   # bots con el filtro de zonas
+ZONE_INVERT_BY_ENGINE = {"ratio": 1.31, "ratio_nv": 1.31, "ratio_dir": 1.31,   # límite INVERTIR por defecto (ratio_rev: 1.3)
+                         "ratio_p50": 1.31, "ratio_be": 1.31}
 ZONE_INVERT, ZONE_NORMAL, ZONE_HIGH = "INVERTIR", "NORMAL", "ALTA"
 ZONE_HIGH_MODES = ("normal", "no_operar")
 # Salida por ratio de una invertida: se cierra cuando la ORIGINAL habría cerrado por TP por ratio (puede ser
@@ -397,7 +402,8 @@ MIN_HOLD_S = max(0.0, float(os.getenv("MIN_HOLD_S", "2")))
 IND_RSI_PERIOD = int(os.getenv("IND_RSI_PERIOD", "14"))
 IND_RSI_LEVEL = float(os.getenv("IND_RSI_LEVEL", "13"))       # SHORT: RSI < 13 · LONG: RSI > 87
 IND_VWAP_K = float(os.getenv("IND_VWAP_K", "2.5"))
-IND_DEFAULT_ON = {"ratio": True, "ratio_tp": False, "ratio_rev": True, "ratio_nv": True, "ratio_dir": True}
+IND_DEFAULT_ON = {"ratio": True, "ratio_tp": False, "ratio_rev": True, "ratio_nv": True, "ratio_dir": True,
+                  "ratio_p50": True, "ratio_be": True}
 # Velas del RSI/VWAP: se piden por REST a otros exchanges, en este orden (el primero que tenga el
 # par); Binance solo como último recurso, para no gastar su REST (solo el ratio lo usa).
 # Bybit linear, KuCoin futuros, MEXC contratos y Binance USDⓈ-M son FUTUROS; Coinbase es SPOT (solo
@@ -704,6 +710,54 @@ def load_dir_cfg(raw) -> dict:
         tp, sl = _pct_or(row.get("tp"), d["tp"]), _pct_or(row.get("sl"), d["sl"])
         out[key] = {"tp": tp, "sl": sl if sl < 100 else d["sl"]}
     return {"tp_sl": out, "ratio_exit": bool(raw.get("ratio_exit", RATIO_EXIT_BY_RATIO))}
+
+
+# ── Bots ratio_p50 y ratio_be: "ratio" + cierre parcial (y, en ratio_be, SL del resto a la entrada) ──────
+PARTIAL_PCT      = abs(float(os.getenv("PARTIAL_PCT", "3")))         # avance a favor (%) que dispara el parcial
+PARTIAL_SIZE_PCT = abs(float(os.getenv("PARTIAL_SIZE_PCT", "50")))   # % de la cantidad que se cierra
+BE_OFFSET_PCT    = float(os.getenv("BE_OFFSET_PCT", "0.2"))          # SL del resto: entrada + esto % a favor
+PARTIAL_REASON   = "TP_PARCIAL"
+BE_SL_REASON     = "SL_ENTRADA"                                      # SL del resto ya movido a la entrada
+PART_KEYS = ("tp_pct", "sl_pct", "partial_pct", "partial_size", "be_offset")
+
+
+def load_part_cfg(raw, with_be: bool) -> dict:
+    """Ajustes de ratio_p50 / ratio_be desde lo guardado (valores inválidos → por defecto)."""
+    raw = raw if isinstance(raw, dict) else {}
+    sl = _pct_or(raw.get("sl_pct"), RATIO_SL_PCT)
+    size = _pct_or(raw.get("partial_size"), PARTIAL_SIZE_PCT, 100.0)
+    cfg = {"tp_pct": _pct_or(raw.get("tp_pct"), RATIO_TP_PCT),
+           "sl_pct": sl if sl < 100 else RATIO_SL_PCT,
+           "ratio_exit": bool(raw.get("ratio_exit", RATIO_EXIT_BY_RATIO)),
+           "partial_pct": _pct_or(raw.get("partial_pct"), PARTIAL_PCT),
+           "partial_size": size if 0 < size < 100 else PARTIAL_SIZE_PCT}
+    if with_be:
+        try:
+            off = float(raw.get("be_offset", BE_OFFSET_PCT))
+        except (TypeError, ValueError):
+            off = BE_OFFSET_PCT
+        cfg["be_offset"] = off if isfinite(off) and -50 < off < 100 else BE_OFFSET_PCT
+    return cfg
+
+
+def be_sl_price(entry: float, direction: str, offset_pct: float) -> float:
+    """SL del resto tras el parcial (ratio_be): la entrada desplazada `offset_pct` % A FAVOR
+    (+0,2 % cubre las fees de entrada y salida; 0 = entrada exacta; negativo = por debajo)."""
+    if entry <= 0:
+        return 0.0
+    return entry * (1 + offset_pct / 100.0) if direction == LONG else entry * (1 - offset_pct / 100.0)
+
+
+def partial_qty(qty: float, size_pct: float, step: float) -> Tuple[float, float]:
+    """(cantidad a cerrar, cantidad que queda) redondeando HACIA ABAJO al stepSize. (0, qty) si no se puede
+    partir (la parte o el resto quedarían en 0)."""
+    step = step if step > 0 else 0.001
+    decs = _decimals(step)
+    part = round(math.floor(qty * size_pct / 100.0 / step + 1e-9) * step, decs)
+    rest = round(qty - part, decs)
+    if part <= 0 or rest <= 0:
+        return 0.0, qty
+    return part, rest
 
 
 def funding_side(rate: float) -> Optional[str]:
@@ -1208,6 +1262,12 @@ class Position:
     senal_pct_4h:  Optional[float] = None
     senal_rsi:     Optional[float] = None   # RSI 1m (periodo del TP RSI/VWAP) al precio de la señal
     senal_fuente:  str = ""                 # velas usadas: "Binance futuros" | "Bybit futuros"…
+    # ── Cierre parcial (ratio_p50 / ratio_be) ──
+    parcial:        bool = False    # este registro es el CIERRE PARCIAL (la parte cerrada), no la posición entera
+    parcial_hecho:  bool = False    # la posición ya hizo su parcial (lo que queda es el resto)
+    parcial_qty:    float = 0.0     # cantidad cerrada en el parcial
+    parcial_precio: float = 0.0     # precio al que se cerró el parcial
+    qty_inicial:    float = 0.0     # cantidad abierta antes del parcial (0 = sin parcial)
 
     def update(self, price: float) -> float:
         """Actualiza precio y excursiones. Llamar con el lock del bot tomado."""
@@ -1234,13 +1294,17 @@ ENGINE_RATIO_TP = "ratio_tp"       # mismas entradas; sale SOLO por el TP del ra
 ENGINE_RATIO_REV = "ratio_rev"     # mismas entradas; TP/SL propios + trade de venganza tras una pérdida
 ENGINE_RATIO_NV = "ratio_nv"       # mismas entradas; TP/SL distintos en NORMAL e INVERTIDA
 ENGINE_RATIO_DIR = "ratio_dir"     # mismas entradas; TP/SL por (NORMAL|INVERTIDA) × (LONG|SHORT)
-RATIO_ENGINES = (ENGINE_RATIO, ENGINE_RATIO_TP, ENGINE_RATIO_REV, ENGINE_RATIO_NV, ENGINE_RATIO_DIR)
+ENGINE_RATIO_P50 = "ratio_p50"     # igual que ratio + cierre parcial (50 % al +3 %)
+ENGINE_RATIO_BE = "ratio_be"       # igual que ratio_p50 + SL del resto a la entrada (+0,2 %) tras el parcial
+PARTIAL_ENGINES = (ENGINE_RATIO_P50, ENGINE_RATIO_BE)
+RATIO_ENGINES = (ENGINE_RATIO, ENGINE_RATIO_TP, ENGINE_RATIO_REV, ENGINE_RATIO_NV, ENGINE_RATIO_DIR) + PARTIAL_ENGINES
 ENGINE_FUNDING = "funding"         # cobra funding alto: entra justo antes del cobro y sale justo después
 KLINE_ENGINES = (ENGINE_CLOSE, ENGINE_LIVE)
 ENGINE_LABELS = {ENGINE_CLOSE: "Bot al cierre", ENGINE_LIVE: "Bot en vivo",
                  ENGINE_RATIO: "Bot ratio TP/SL", ENGINE_RATIO_TP: "Bot ratio solo TP ratio",
                  ENGINE_RATIO_REV: "Bot ratio + venganza", ENGINE_FUNDING: "Bot funding alto",
-                 ENGINE_RATIO_NV: "Bot ratio normal/invertido", ENGINE_RATIO_DIR: "Bot ratio por dirección"}
+                 ENGINE_RATIO_NV: "Bot ratio normal/invertido", ENGINE_RATIO_DIR: "Bot ratio por dirección",
+                 ENGINE_RATIO_P50: "Bot ratio + parcial", ENGINE_RATIO_BE: "Bot ratio + parcial + SL a entrada"}
 _RATIO_ENTRY_HINT = ("SHORT cuando el ratio de los top traders CAE en un ganador (24 h ≥ +X %); LONG cuando SUBE en "
                      "un perdedor (24 h ≤ −X %)")
 ENGINE_HINTS = {
@@ -1249,6 +1313,9 @@ ENGINE_HINTS = {
     ENGINE_RATIO_REV: _RATIO_ENTRY_HINT + ". TP/SL propios; si cierra en pérdida abre un trade de venganza para recuperarla",
     ENGINE_RATIO_NV: _RATIO_ENTRY_HINT + ". TP/SL propios para las NORMALES y otros para las INVERTIDAS (sin intercambio)",
     ENGINE_RATIO_DIR: _RATIO_ENTRY_HINT + ". TP/SL propios por modo (normal/invertida) y dirección (LONG/SHORT)",
+    ENGINE_RATIO_P50: _RATIO_ENTRY_HINT + ". Igual que ratio TP/SL + cierra una parte (50 %) al +X % (3 %)",
+    ENGINE_RATIO_BE: _RATIO_ENTRY_HINT + (". Igual que ratio TP/SL + cierra una parte (50 %) al +X % (3 %) y lleva "
+                                          "el SL del resto a la entrada (+0,2 % para cubrir las fees)"),
     ENGINE_CLOSE: "entra cuando la vela 1m CIERRA con cuerpo ≥ umbral",
     ENGINE_LIVE:  "entra en cuanto la vela 1m EN CURSO supera el umbral, sin esperar al cierre",
     ENGINE_FUNDING: ("con funding ≥ ±X % abre en el lado que cobra (SHORT si es positivo, LONG si es negativo) "
@@ -1579,6 +1646,9 @@ class KlineBot:
         # Bots ratio_nv y ratio_dir: su TP/SL por modo (normal/invertida) y por dirección.
         self.nv_cfg = load_nv_cfg(settings.get("ratio_nv"))
         self.dir_cfg = load_dir_cfg(settings.get("ratio_dir"))
+        # Bots ratio_p50 / ratio_be: TP/SL propios + cierre parcial (y desfase del SL a la entrada en ratio_be).
+        ps = settings.get("ratio_partial") if isinstance(settings.get("ratio_partial"), dict) else {}
+        self.part_cfg = {n: load_part_cfg(ps.get(n), n == ENGINE_RATIO_BE) for n in PARTIAL_ENGINES}
         # Filtro por zonas de ratio_entry: uno por bot (ratio y ratio_rev), editable en caliente.
         zs = settings.get("ratio_zones") if isinstance(settings.get("ratio_zones"), dict) else {}
         self.zone_cfg = {n: load_zone_cfg(zs.get(n), ZONE_INVERT_BY_ENGINE.get(n)) for n in ZONE_ENGINES}
@@ -1804,7 +1874,7 @@ class KlineBot:
                 "inverted": self.inverted, "fee_pct": self.fee_pct,
                 "profit_target_usd": self.profit_target_usd, "max_open": self.max_open,
                 "executor_paused": self.executor_paused, "ratio": self.ratio_cfg, "ratio_rev": self.rev_cfg,
-                "ratio_nv": self.nv_cfg, "ratio_dir": self.dir_cfg,
+                "ratio_nv": self.nv_cfg, "ratio_dir": self.dir_cfg, "ratio_partial": self.part_cfg,
                 "ratio_zones": self.zone_cfg,
                 "klines_enabled": self.klines_enabled, "watch_live_price": self.watch_live,
                 "fast_prices": self.fast_prices, "min_hold_s": self.min_hold_s, "indicators": self.ind_cfg,
@@ -2105,6 +2175,8 @@ class KlineBot:
         self.log(f"{ENGINE_LABELS[ENGINE_RATIO_REV]} | {self._rev_desc()}")
         self.log(f"{ENGINE_LABELS[ENGINE_RATIO_NV]} | {self._nv_desc()}")
         self.log(f"{ENGINE_LABELS[ENGINE_RATIO_DIR]} | {self._dir_desc()}")
+        for n in PARTIAL_ENGINES:
+            self.log(f"{ENGINE_LABELS[n]} | {self._part_desc(n)}")
         for n in ZONE_ENGINES:
             self.log(f"{ENGINE_LABELS[n]} | filtro de zonas de ratio_entry {self._zone_desc(n)}")
         self.log(f"{ENGINE_LABELS[ENGINE_FUNDING]} | {self._funding_desc()}"
@@ -2576,10 +2648,14 @@ class KlineBot:
                 for tid, pos in eng.positions.items():
                     if pos.symbol != symbol:
                         continue
-                    pos.update(price)
+                    move = pos.update(price)
                     if pos.strategy in RATIO_ENGINES:
                         # TP/SL fijos por precio (la salida por ratio se revisa en el ciclo de 5 min)
                         reason = price_exit(price, pos.direction, pos.tp_price, pos.sl_price)
+                        if reason == "SL" and pos.parcial_hecho and pos.strategy == ENGINE_RATIO_BE:
+                            reason = BE_SL_REASON           # el SL del resto ya estaba en la entrada
+                        elif reason is None and self._partial_due(pos, move):
+                            reason = PARTIAL_REASON         # cierre parcial: el resto sigue abierto
                     elif exit_hit(price, pos.tp_price, pos.direction, pos.inverted):
                         reason = "SL" if pos.inverted else "TP"
                     else:
@@ -2595,7 +2671,83 @@ class KlineBot:
             self._wake_after_hold(symbol, wait)
         if hits and self.store.can_act():
             for tid, reason in hits:
-                self._close(tid, price, reason)
+                if reason == PARTIAL_REASON:
+                    self._partial_close(tid, price)
+                else:
+                    self._close(tid, price, reason)
+
+    # ── Cierre parcial (ratio_p50 / ratio_be) ─────────────────────────────────
+
+    def _partial_due(self, pos: Position, move: float) -> bool:
+        """¿Toca el parcial? Solo bots con parcial, una vez por posición, al +partial_pct % a favor. Con el lock."""
+        if pos.parcial_hecho or pos.revenge or pos.strategy not in PARTIAL_ENGINES:
+            return False
+        pct = self.part_cfg[pos.strategy]["partial_pct"]
+        return pct > 0 and move >= pct - 1e-9
+
+    def _part_be_sl(self, pos: Position) -> float:
+        """SL del resto de una ratio_be que ya hizo el parcial (entrada ± desfase); 0 si no aplica."""
+        if pos.strategy != ENGINE_RATIO_BE or not pos.parcial_hecho:
+            return 0.0
+        return be_sl_price(pos.entry_price, pos.direction, self.part_cfg[ENGINE_RATIO_BE]["be_offset"])
+
+    def _partial_close(self, trade_id: int, price: float) -> bool:
+        """Cierra `partial_size` % de la posición al precio en vivo: la parte va al historial (y al CSV) como un
+        cierre propio con reason TP_PARCIAL y las mismas columnas de señal; el resto sigue abierto con el mismo
+        trade_id, su TP/SL y, en ratio_be, el SL movido a la entrada + be_offset %. Al executor sale un "close"
+        con "quantity" (solo esa parte) y "partial": true."""
+        with self.lock:
+            eng, pos = self._find(trade_id)
+            if pos is None or trade_id in self._closing or pos.parcial_hecho or eng.name not in PARTIAL_ENGINES:
+                return False
+            cfg = self.part_cfg[eng.name]
+            step = (self.filters.get(pos.symbol) or {}).get("stepSize", 0.001)
+            part_q, rest_q = partial_qty(pos.qty, cfg["partial_size"], step)
+            if part_q <= 0:
+                pos.parcial_hecho = True            # no se puede partir con este stepSize: sigue entera
+                self.log(f"[{eng.label}] #{trade_id} {pos.symbol}: parcial omitido (qty {pos.qty:g} con stepSize "
+                         f"{step:g} no se puede partir al {cfg['partial_size']:g}%)")
+                self.store.mark_dirty(True)
+                return False
+            k = part_q / pos.qty
+            part = Position(**{f.name: getattr(pos, f.name) for f in fields(Position)})
+            part.qty, part.notional = part_q, pos.notional * k
+            part.mfe_usd, part.mae_usd = pos.mfe_usd * k, pos.mae_usd * k
+            part.parcial, part.qty_inicial = True, pos.qty
+            if self._net_pnl(part, price) < 0:      # +X % sin cubrir fees: no es un parcial con ganancia
+                return False
+            pos.qty_inicial = pos.qty
+            pos.qty, pos.notional = rest_q, pos.notional - part.notional
+            pos.mfe_usd, pos.mae_usd = pos.mfe_usd - part.mfe_usd, pos.mae_usd - part.mae_usd
+            pos.parcial_hecho, pos.parcial_qty, pos.parcial_precio = True, part_q, price
+            part.parcial_hecho, part.parcial_qty, part.parcial_precio = True, part_q, price
+            old_sl = pos.sl_price
+            be = self._part_be_sl(pos)
+            if be > 0:
+                pos.sl_price = be
+            send = pos.sent
+            self._closing.add(trade_id)             # nadie más cierra este trade mientras se contabiliza
+        sent_at = time.time()
+        try:
+            if send:
+                self.executor.send({
+                    "action": "close", "trade_id": trade_id, "symbol": pos.symbol, "direction": pos.direction,
+                    "reason": PARTIAL_REASON, "close_price": price, "pnl": round(self._net_pnl(part, price), 6),
+                    "strategy": eng.name, "quantity": part_q, "partial": True,
+                })
+                if pos.ex_tp > 0:                   # su TP en Binance, ahora con la cantidad que queda
+                    self.executor.send({"action": "open_tp", "trade_id": trade_id, "symbol": pos.symbol,
+                                        "direction": pos.direction, "strategy": eng.name,
+                                        "trigger_price": pos.ex_tp, "quantity": rest_q})
+        finally:
+            sl_txt = (f" | SL del resto {old_sl:g} → {pos.sl_price:g} (entrada "
+                      f"{self.part_cfg[ENGINE_RATIO_BE]['be_offset']:+g}%)" if be > 0 else "")
+            self.log(f"[{eng.label}] PARCIAL #{trade_id} {pos.symbol} {pos.direction}: cierra {part_q:g} de "
+                     f"{part_q + rest_q:g} a {price:g} | queda {rest_q:g}{sl_txt}")
+            # _finish_close suelta el _closing del trade al terminar: el resto vuelve a poder cerrarse.
+            self._finish_close(eng, part, price, "precio en vivo", PARTIAL_REASON, None, sent_at)
+        self._on_price_event(pos.symbol, "parcial")     # el SL nuevo puede estar ya tocado
+        return True
 
     def _tp_without_profit(self, pos: Position, price: float, reason: str) -> bool:
         """Un cierre por TP (precio, ratio o RSI/VWAP) que a `price` saldría con PnL neto negativo
@@ -2706,7 +2858,7 @@ class KlineBot:
                 eng.total_realized_pnl += pnl
                 eng.closed_trades.insert(0, rec)
                 del eng.closed_trades[500:]
-                if COOLDOWN_SECONDS > 0:
+                if COOLDOWN_SECONDS > 0 and not pos.parcial:
                     eng.cooldown[pos.symbol] = now + COOLDOWN_SECONDS
                 # Misma sección crítica que contabiliza el cierre: el guardado lleva ambas cosas.
                 self.store.append_trade(rec)
@@ -2842,6 +2994,9 @@ class KlineBot:
         if name == ENGINE_RATIO_DIR:
             row = self.dir_cfg["tp_sl"]["NORMAL_LONG"]
             return {"tp_pct": row["tp"], "sl_pct": row["sl"], "ratio_exit": self.dir_cfg["ratio_exit"]}
+        if name in PARTIAL_ENGINES:
+            c = self.part_cfg[name]
+            return {"tp_pct": c["tp_pct"], "sl_pct": c["sl_pct"], "ratio_exit": c["ratio_exit"]}
         c = self.rev_cfg if name == ENGINE_RATIO_REV else self.ratio_cfg
         return {"tp_pct": c["tp_pct"], "sl_pct": c["sl_pct"], "ratio_exit": c["ratio_exit"]}
 
@@ -2993,6 +3148,9 @@ class KlineBot:
                         tp_pct, sl_pct = self._pos_exit_pcts(p, name)
                         p.tp_price, p.sl_price = tp_sl_prices(p.entry_price, p.direction, tp_pct, sl_pct)
                         p.tp_pct_aplicado, p.sl_pct_aplicado = tp_pct, sl_pct
+                        be = self._part_be_sl(p)    # ratio_be tras el parcial: el SL del resto sigue en la entrada
+                        if be > 0:
+                            p.sl_price = be
                         syms.add(p.symbol)
                         changed.append(p)
         for p in changed:
@@ -3061,6 +3219,50 @@ class KlineBot:
         self.store.mark_dirty(True)
         self.log(f"[config] {ENGINE_LABELS[ENGINE_RATIO_DIR]}: {self._dir_desc()}")
         return {"tp_sl": {k: dict(v) for k, v in new["tp_sl"].items()}, "ratio_exit": new["ratio_exit"]}
+
+    def _part_desc(self, name: str, c: Optional[dict] = None) -> str:
+        c = c or self.part_cfg[name]
+        be = (f" · SL del resto a la entrada {c['be_offset']:+g}%" if "be_offset" in c else "")
+        return (f"TP +{c['tp_pct']:g}% · SL -{c['sl_pct']:g}% · parcial {c['partial_size']:g}% al "
+                f"+{c['partial_pct']:g}%{be}{' · TP por ratio' if c['ratio_exit'] else ''}")
+
+    def set_part_config(self, name: str, **kw) -> dict:
+        """En caliente: TP/SL, % del parcial, tamaño del parcial y (ratio_be) desfase del SL a la entrada.
+        TP/SL y desfase se aplican también a las abiertas; el % del parcial a las que aún no lo hicieron."""
+        if name not in PARTIAL_ENGINES:
+            raise ValueError(f"engine debe ser {' o '.join(PARTIAL_ENGINES)}")
+        old = self.part_cfg[name]
+        new = dict(old)
+        for key in PART_KEYS:
+            v = kw.get(key)
+            if v is None:
+                continue
+            if key == "be_offset":
+                if "be_offset" not in old:
+                    raise ValueError("be_offset solo existe en ratio_be")
+                v = float(v)
+                if not (isfinite(v) and -50 < v < 100):
+                    raise ValueError("be_offset debe estar entre -50 y 100")
+            else:
+                v = abs(float(v))
+                if not isfinite(v) or v > 1000:
+                    raise ValueError(f"{key} debe estar entre 0 y 1000")
+            new[key] = v
+        if kw.get("ratio_exit") is not None:
+            new["ratio_exit"] = bool(kw["ratio_exit"])
+        if new["sl_pct"] >= 100:
+            raise ValueError("el stop loss debe ser menor que 100 %")
+        if not 0 < new["partial_size"] < 100:
+            raise ValueError("partial_size (% que se cierra) debe estar entre 0 y 100 (sin incluirlos)")
+        if new == old:
+            return dict(old)
+        self.part_cfg[name] = new
+        if any(new.get(k) != old.get(k) for k in ("tp_pct", "sl_pct", "partial_pct", "be_offset")):
+            self._apply_ratio_exits((name,))
+        self._save_settings()
+        self.store.mark_dirty(True)
+        self.log(f"[config] {ENGINE_LABELS[name]}: {self._part_desc(name)}")
+        return dict(new)
 
     def _rev_desc(self, c: Optional[dict] = None) -> str:
         c = c or self.rev_cfg
@@ -4471,6 +4673,7 @@ class KlineBot:
             "cfg": cfg, "rev": dict(self.rev_cfg), "revenge_count": self.revenge_count,
             "nv": dict(self.nv_cfg),
             "dir": {"tp_sl": {k: dict(v) for k, v in self.dir_cfg["tp_sl"].items()}, "ratio_exit": self.dir_cfg["ratio_exit"]},
+            "part": {n: dict(c) for n, c in self.part_cfg.items()},
             "zones": {n: dict(z) for n, z in self.zone_cfg.items()},
             "rows": rows, "watch_count": len(self.watch),
             "long_enabled": not eng.blocked[LONG], "short_enabled": not eng.blocked[SHORT],
@@ -5609,7 +5812,8 @@ class KlineBot:
     def _adopt_executor_lots(self, lots: List[dict]) -> int:
         with self.lock:
             known = {tid for e in self.engines.values() for tid in e.positions}
-            known |= {int(_num(t.get("trade_id"))) for e in self.engines.values() for t in e.closed_trades}
+            known |= {int(_num(t.get("trade_id"))) for e in self.engines.values() for t in e.closed_trades
+                      if not t.get("parcial")}             # tras un parcial el resto sigue abierto con ese trade_id
             known |= set(self._closing)
         added: List[Position] = []
         for lot in lots:
@@ -5718,9 +5922,12 @@ class KlineBot:
                            move_pct=favorable_move_pct(price, p.entry_price, p.direction),
                            pnl=self._net_pnl(p, price), age_s=round(now - p.opened_ts),
                            opened=_utc(p.opened_ts, "%m-%d %H:%M:%S"))
+                if p.parcial_hecho:                 # solo cuando hay parcial: no engorda las demás filas
+                    row["parcial_qty"] = p.parcial_qty
                 positions.append(row)
             closed = ([{**{k: t.get(k) for k in self._CLOSED_FIELDS},
-                        "closed": _utc(t.get("closed_at_ts", 0), "%m-%d %H:%M:%S")}
+                        "closed": _utc(t.get("closed_at_ts", 0), "%m-%d %H:%M:%S"),
+                        **({"parcial": True} if t.get("parcial") else {})}
                        for t in eng.closed_trades[:self.WEB_CLOSED_ROWS]] if "closed" in parts else [])
             signals = ([{k: sg.get(k) for k in self._SIGNAL_FIELDS}
                         for sg in list(eng.signals)[:self.WEB_SIGNAL_ROWS]] if "signals" in parts else [])
@@ -6134,6 +6341,8 @@ def api_ratio_set():
         return _nv_set(data)
     if data.get("engine") == ENGINE_RATIO_DIR:
         return _dir_set(data)
+    if data.get("engine") in PARTIAL_ENGINES:
+        return _part_set(data)
     vals = {}
     for key, lo, hi in (("watch_min_pct", 0, 1000), ("drop_min_pct", 0, 100), ("drop_max_pct", 0, 100),
                         ("tp_pct", None, 1000), ("sl_pct", None, 99.9)):
@@ -6178,6 +6387,29 @@ def _nv_set(data: dict):
         return jsonify({"ok": False, "error": "Nada que cambiar"}), 400
     try:
         return jsonify({"ok": True, "engine": ENGINE_RATIO_NV, **bot.set_nv_config(**vals)})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+
+def _part_set(data: dict):
+    """Bots ratio_p50 / ratio_be: {"engine": "ratio_be", "tp_pct": 10, "sl_pct": 5, "partial_pct": 3,
+    "partial_size": 50, "be_offset": 0.2, "ratio_exit": true} (todo opcional salvo engine; be_offset solo en
+    ratio_be). TP/SL y be_offset se aplican también a las abiertas."""
+    name = data["engine"]
+    vals = {}
+    for key in PART_KEYS:
+        if data.get(key) in (None, ""):
+            continue
+        try:
+            vals[key] = float(data[key])
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": f"{key} inválido"}), 400
+    if "ratio_exit" in data:
+        vals["ratio_exit"] = _flag(data["ratio_exit"])
+    if not vals:
+        return jsonify({"ok": False, "error": "Nada que cambiar"}), 400
+    try:
+        return jsonify({"ok": True, "engine": name, **bot.set_part_config(name, **vals)})
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
 
@@ -6418,6 +6650,9 @@ TRADE_CSV_COLS = [
     # (ratio) o el cuerpo de vela / funding (otros bots), 24 h de la decisión, precio 5 m/1 h/4 h y RSI 1m.
     "senal_ratio_previo", "senal_ratio", "senal_cambio_pct", "senal_pct_24h", "senal_pct_5m", "senal_pct_1h",
     "senal_pct_4h", "senal_rsi", "senal_fuente",
+    # Cierre parcial (ratio_p50 / ratio_be): parcial=True es la PARTE cerrada; en el cierre del resto,
+    # parcial_hecho=True con la cantidad y el precio del parcial y la cantidad abierta al principio.
+    "parcial", "parcial_hecho", "parcial_qty", "parcial_precio", "qty_inicial",
 ]
 # Columnas del CSV que repiten un campo con nombre propio, para leer la señal agrupada.
 TRADE_CSV_ALIASES = {"senal_ratio_previo": "ratio_trigger", "senal_ratio": "ratio_entry", "senal_cambio_pct": "signal_pct"}
@@ -7030,6 +7265,94 @@ HTML = r"""<!doctype html>
       </div>
     </details>
 
+    <details class="panel" data-key="b_ratio_p50" open>
+      <summary>Bot ratio + parcial <span class="hint" id="pSum_ratio_p50"></span><span class="right" id="pState_ratio_p50"></span></summary>
+      <div class="body">
+        <div class="cols2">
+          <div class="box">
+            <h4>Salida y parcial <span class="muted" style="font-weight:400">· también para las abiertas</span></h4>
+            <form id="pForm_ratio_p50" data-part="ratio_p50">
+              <label class="f">TP, % a favor <span id="pCur_tp_pct_ratio_p50"></span>
+                <input name="tp_pct" type="number" step="0.1" min="0" max="1000" placeholder="0 = apagado"></label>
+              <label class="f">SL, % en contra <span id="pCur_sl_pct_ratio_p50"></span>
+                <input name="sl_pct" type="number" step="0.1" min="0" max="99.9" placeholder="0 = apagado"></label>
+              <label class="f">Parcial al +% a favor <span id="pCur_partial_pct_ratio_p50"></span>
+                <input name="partial_pct" type="number" step="0.1" min="0" max="1000" placeholder="0 = sin parcial"></label>
+              <label class="f">% de la cantidad que cierra el parcial <span id="pCur_partial_size_ratio_p50"></span>
+                <input name="partial_size" type="number" step="1" min="1" max="99" placeholder="ej. 50"></label>
+              <button type="submit">Guardar</button>
+            </form>
+            <div class="row c" style="margin-top:10px">
+              <button type="button" class="small" data-act="xRatioExit" data-eng="ratio_p50" id="xBtnExit_ratio_p50">—</button>
+            </div>
+            <div class="note">Al llegar al +X % a favor cierra esa parte (TP_PARCIAL en el historial y en el CSV); el resto sigue con su TP y su SL. En las invertidas el TP y el SL se intercambian, como en ratio TP/SL.</div>
+          </div>
+          <div class="box"><h4>Direcciones y estado</h4><div class="row c" id="rb_ratio_p50"></div></div>
+        </div>
+        <div class="box" style="margin-top:12px">
+          <h4>Filtro por zonas de ratio_entry <span class="st" id="zSt_ratio_p50">—</span></h4>
+          <div class="row c">
+            <button type="button" class="switch" data-act="zoneToggle" data-zeng="ratio_p50" id="zOn_ratio_p50" aria-label="Activar o desactivar el filtro de zonas"><i></i></button>
+            <button type="button" class="small" data-act="zoneTpInv" data-zeng="ratio_p50" id="zTpInv_ratio_p50">—</button>
+          </div>
+          <form id="zForm_ratio_p50" data-zone="ratio_p50" style="margin-top:10px">
+            <label class="f">Invertir si ratio_entry ≤ <span id="zCurInv_ratio_p50"></span>
+              <input name="limite_invertir" type="number" step="0.01" min="0.01" max="1000" placeholder="ej. 1.31"></label>
+            <label class="f">Normal si ratio_entry ≤ <span id="zCurNor_ratio_p50"></span>
+              <input name="limite_normal" type="number" step="0.01" min="0.01" max="1000" placeholder="ej. 2.0"></label>
+            <button type="submit">Guardar</button>
+          </form>
+          <div class="row c" style="margin-top:10px"><span class="muted" style="font-size:12px">Zona alta (ratio &gt; límite normal):</span> <span class="seg" id="zHigh_ratio_p50"></span></div>
+          <div class="note" id="zNote_ratio_p50"></div>
+        </div>
+      </div>
+    </details>
+
+    <details class="panel" data-key="b_ratio_be" open>
+      <summary>Bot ratio + parcial + SL a entrada <span class="hint" id="pSum_ratio_be"></span><span class="right" id="pState_ratio_be"></span></summary>
+      <div class="body">
+        <div class="cols2">
+          <div class="box">
+            <h4>Salida y parcial <span class="muted" style="font-weight:400">· también para las abiertas</span></h4>
+            <form id="pForm_ratio_be" data-part="ratio_be">
+              <label class="f">TP, % a favor <span id="pCur_tp_pct_ratio_be"></span>
+                <input name="tp_pct" type="number" step="0.1" min="0" max="1000" placeholder="0 = apagado"></label>
+              <label class="f">SL, % en contra <span id="pCur_sl_pct_ratio_be"></span>
+                <input name="sl_pct" type="number" step="0.1" min="0" max="99.9" placeholder="0 = apagado"></label>
+              <label class="f">Parcial al +% a favor <span id="pCur_partial_pct_ratio_be"></span>
+                <input name="partial_pct" type="number" step="0.1" min="0" max="1000" placeholder="0 = sin parcial"></label>
+              <label class="f">% de la cantidad que cierra el parcial <span id="pCur_partial_size_ratio_be"></span>
+                <input name="partial_size" type="number" step="1" min="1" max="99" placeholder="ej. 50"></label>
+              <label class="f">SL del resto tras el parcial, % sobre la entrada <span id="pCur_be_offset_ratio_be"></span>
+                <input name="be_offset" type="number" step="0.05" min="-49" max="99" placeholder="0.2 cubre las fees"></label>
+              <button type="submit">Guardar</button>
+            </form>
+            <div class="row c" style="margin-top:10px">
+              <button type="button" class="small" data-act="xRatioExit" data-eng="ratio_be" id="xBtnExit_ratio_be">—</button>
+            </div>
+            <div class="note">Al llegar al +X % a favor cierra esa parte (TP_PARCIAL en el historial y en el CSV); el resto sigue con su TP y el SL pasa a la entrada + el desfase (SL_ENTRADA si salta). En las invertidas el TP y el SL se intercambian, como en ratio TP/SL.</div>
+          </div>
+          <div class="box"><h4>Direcciones y estado</h4><div class="row c" id="rb_ratio_be"></div></div>
+        </div>
+        <div class="box" style="margin-top:12px">
+          <h4>Filtro por zonas de ratio_entry <span class="st" id="zSt_ratio_be">—</span></h4>
+          <div class="row c">
+            <button type="button" class="switch" data-act="zoneToggle" data-zeng="ratio_be" id="zOn_ratio_be" aria-label="Activar o desactivar el filtro de zonas"><i></i></button>
+            <button type="button" class="small" data-act="zoneTpInv" data-zeng="ratio_be" id="zTpInv_ratio_be">—</button>
+          </div>
+          <form id="zForm_ratio_be" data-zone="ratio_be" style="margin-top:10px">
+            <label class="f">Invertir si ratio_entry ≤ <span id="zCurInv_ratio_be"></span>
+              <input name="limite_invertir" type="number" step="0.01" min="0.01" max="1000" placeholder="ej. 1.31"></label>
+            <label class="f">Normal si ratio_entry ≤ <span id="zCurNor_ratio_be"></span>
+              <input name="limite_normal" type="number" step="0.01" min="0.01" max="1000" placeholder="ej. 2.0"></label>
+            <button type="submit">Guardar</button>
+          </form>
+          <div class="row c" style="margin-top:10px"><span class="muted" style="font-size:12px">Zona alta (ratio &gt; límite normal):</span> <span class="seg" id="zHigh_ratio_be"></span></div>
+          <div class="note" id="zNote_ratio_be"></div>
+        </div>
+      </div>
+    </details>
+
     <details class="panel" data-key="b_funding" open>
       <summary>Bot funding alto <span class="hint" id="fdSum"></span><span class="right" id="fdState"></span></summary>
       <div class="body">
@@ -7188,12 +7511,15 @@ const bytes = b => b >= 1073741824 ? (b/1073741824).toFixed(2) + ' GB' : b >= 10
 const tag = d => `<span class="tag ${esc(d)}">${esc(d)}</span>`;
 const store = {get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
                set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }};
-const ENGINES = ['ratio', 'ratio_tp', 'ratio_rev', 'ratio_nv', 'ratio_dir', 'funding', 'close', 'live'];
-const RATIO = ['ratio', 'ratio_tp', 'ratio_rev', 'ratio_nv', 'ratio_dir'];
+const ENGINES = ['ratio', 'ratio_tp', 'ratio_rev', 'ratio_nv', 'ratio_dir', 'ratio_p50', 'ratio_be', 'funding', 'close', 'live'];
+const RATIO = ['ratio', 'ratio_tp', 'ratio_rev', 'ratio_nv', 'ratio_dir', 'ratio_p50', 'ratio_be'];
+const PART = ['ratio_p50', 'ratio_be'];
+const PARTKEYS = ['tp_pct', 'sl_pct', 'partial_pct', 'partial_size', 'be_offset'];
+const ZONED = ['ratio', 'ratio_rev', 'ratio_nv', 'ratio_dir', 'ratio_p50', 'ratio_be'];
 const DIRKEYS = ['NORMAL_LONG', 'NORMAL_SHORT', 'INVERTIDA_LONG', 'INVERTIDA_SHORT'];
 const NVKEYS = ['tp_normal', 'sl_normal', 'tp_invertido', 'sl_invertido'];
-const SHORT_LABEL = {ratio: 'Ratio TP/SL', ratio_tp: 'Ratio solo TP', ratio_rev: 'Ratio venganza', ratio_nv: 'Ratio normal/inv.', ratio_dir: 'Ratio por dirección', funding: 'Funding', close: 'Al cierre', live: 'En vivo'};
-const PANEL_OF = {ratio: 'b_ratio1', ratio_tp: 'b_ratio_tp', ratio_rev: 'b_ratio_rev', ratio_nv: 'b_ratio_nv', ratio_dir: 'b_ratio_dir', funding: 'b_funding', close: 'b_klines', live: 'b_klines'};
+const SHORT_LABEL = {ratio: 'Ratio TP/SL', ratio_tp: 'Ratio solo TP', ratio_rev: 'Ratio venganza', ratio_nv: 'Ratio normal/inv.', ratio_dir: 'Ratio por dirección', ratio_p50: 'Ratio + parcial', ratio_be: 'Ratio + parcial + SL entrada', funding: 'Funding', close: 'Al cierre', live: 'En vivo'};
+const PANEL_OF = {ratio: 'b_ratio1', ratio_tp: 'b_ratio_tp', ratio_rev: 'b_ratio_rev', ratio_nv: 'b_ratio_nv', ratio_dir: 'b_ratio_dir', ratio_p50: 'b_ratio_p50', ratio_be: 'b_ratio_be', funding: 'b_funding', close: 'b_klines', live: 'b_klines'};
 const hms = ts => ts ? new Date(ts * 1000).toISOString().slice(11, 19) : '—';
 // Salida de cada bot de ratio: {tp_pct, sl_pct, ratio_exit}.
 const exitOf = (d, n) => {
@@ -7201,11 +7527,13 @@ const exitOf = (d, n) => {
   if (n === 'ratio_tp') return {tp_pct: 0, sl_pct: 0, ratio_exit: true};
   if (n === 'ratio_nv') { const c = R.nv || {}; return {tp_pct: c.tp_normal, sl_pct: c.sl_normal, ratio_exit: c.ratio_exit}; }
   if (n === 'ratio_dir') { const c = R.dir || {}, w = (c.tp_sl || {}).NORMAL_LONG || {}; return {tp_pct: w.tp, sl_pct: w.sl, ratio_exit: c.ratio_exit}; }
+  if (PART.includes(n)) return (R.part || {})[n] || {};
   return (n === 'ratio_rev' ? R.rev : R.cfg) || {};
 };
 const nvText = c => `Normal ${c.tp_normal}/${c.sl_normal} · Invertida ${c.tp_invertido}/${c.sl_invertido}${c.ratio_exit ? ' · TP ratio' : ''}`;
 const dirText = c => DIRKEYS.map(k => { const w = (c.tp_sl || {})[k] || {}; return `${k[0]}-${k.endsWith('LONG') ? 'L' : 'S'} ${w.tp}/${w.sl}`; }).join(' · ') + (c.ratio_exit ? ' · TP ratio' : '');
-const exitText = (d, n, xc) => n === 'ratio_tp' ? 'solo TP ratio' : n === 'ratio_nv' ? nvText((d.ratio || {}).nv || {}) : n === 'ratio_dir' ? dirText((d.ratio || {}).dir || {}) : tpsl(xc);
+const partText = c => `${tpsl(c)} · parcial ${c.partial_size}% al +${c.partial_pct}%${c.be_offset !== undefined ? ` · SL resto a entrada ${c.be_offset >= 0 ? '+' : ''}${c.be_offset}%` : ''}`;
+const exitText = (d, n, xc) => PART.includes(n) ? partText(xc) : n === 'ratio_tp' ? 'solo TP ratio' : n === 'ratio_nv' ? nvText((d.ratio || {}).nv || {}) : n === 'ratio_dir' ? dirText((d.ratio || {}).dir || {}) : tpsl(xc);
 const tpsl = c => `TP ${c.tp_pct > 0 ? '+' + c.tp_pct + '%' : 'off'} · SL ${c.sl_pct > 0 ? '−' + c.sl_pct + '%' : 'off'}${c.ratio_exit ? ' · TP ratio' : ''}`;
 const VIEWS = ['resumen', 'operaciones', 'bots', 'mercado', 'historial', 'sistema'];
 let cur = store.get('botkline_engine', 'ratio'); if (!ENGINES.includes(cur)) cur = 'ratio';
@@ -7471,7 +7799,7 @@ function render(d) {
                          !row.revenge && exitOf(d, row._eng).ratio_exit && (!row.inverted || ((d.ratio || {}).zones || {})[row._eng]?.tp_ratio_en_invertidas) ? `<span class="muted">ratio ${(row.direccion_senal || row.direction) === 'SHORT' ? '≥' : '≤'}</span> ${num(row.ratio_target || row.ratio_trigger, 4)}${rn[row.symbol] && rn[row.symbol].last != null ? ` <span class="muted">(ahora ${num(rn[row.symbol].last, 4)})</span>` : ''}` : ''].filter(Boolean).join(' · ')
                       : `<span class="muted">${row.inverted ? 'SL' : 'TP'}</span> ${num(row.tp_price, 8)}`;
     return `<tr><td><b>${esc(row.symbol)}</b> <span class="muted">#${row.trade_id}</span>${row.sent === false ? ' <span class="st off">SIMULADA</span>' : ''}</td>
-      <td>${esc(SHORT_LABEL[row._eng])}</td><td>${tag(row.direction)}${row.revenge ? ' <span class="tag REV">VENGANZA</span>' : ''}${isR && row.inverted ? ` <span class="tag REV" title="señal ${esc(row.direccion_senal)}">INVERTIDA</span>` : ''}</td>
+      <td>${esc(SHORT_LABEL[row._eng])}</td><td>${tag(row.direction)}${row.revenge ? ' <span class="tag REV">VENGANZA</span>' : ''}${isR && row.inverted ? ` <span class="tag REV" title="señal ${esc(row.direccion_senal)}">INVERTIDA</span>` : ''}${row.parcial_qty ? ` <span class="st on" title="ya cerró ${row.parcial_qty} en el parcial">PARCIAL HECHO</span>` : ''}</td>
       <td>${row.revenge ? `venganza de #${row.rev_parent}` : isF ? `funding ${pct(row.funding_rate || 0)} · ${hms(row.funding_ts)}` : isR ? `${num(row.ratio_trigger, 4)}→${num(row.ratio_entry, 4)} ${pct(row.ratio_change_pct || 0)}` : pct(row.signal_pct)}</td>
       <td>${num(row.entry_price, 8)}</td><td>${num(row.price, 8)}</td><td>${pct(row.move_pct)}</td><td>${exits || '—'}</td>
       <td>${num(row.notional, 2)}</td><td>${usd(row.pnl)}</td>
@@ -7532,7 +7860,16 @@ function render(d) {
   q('r4State').innerHTML = stateOf('ratio_nv'); q('r5State').innerHTML = stateOf('ratio_dir');
   for (const k of NVKEYS) q('nvCur_' + k).textContent = `(ahora ${nvc[k] > 0 ? nvc[k] + '%' : 'apagado'})`;
   for (const k of DIRKEYS) { const w = (drc.tp_sl || {})[k] || {}; q('dirCur_' + k).textContent = `(ahora ${w.tp}/${w.sl})`; }
-  for (const [n, c] of [['ratio_nv', nvc], ['ratio_dir', drc]]) {
+  const pc = r.part || {};
+  for (const n of PART) {
+    const c = pc[n] || {};
+    q('pSum_' + n).textContent = partText(c); q('pState_' + n).innerHTML = stateOf(n);
+    for (const k of PARTKEYS) {
+      const el = q('pCur_' + k + '_' + n);
+      if (el) el.textContent = `(ahora ${k === 'be_offset' ? (c[k] >= 0 ? '+' : '') + c[k] + '%' : c[k] > 0 ? c[k] + '%' : 'apagado'})`;
+    }
+  }
+  for (const [n, c] of [['ratio_nv', nvc], ['ratio_dir', drc], ...PART.map(n => [n, pc[n] || {}])]) {
     const bx = q('xBtnExit_' + n);
     bx.dataset.on = c.ratio_exit ? '1' : '';
     bx.textContent = c.ratio_exit ? 'TP por ratio activo · desactivar' : 'TP por ratio desactivado · activar';
@@ -7568,7 +7905,7 @@ function render(d) {
   q('rtCurMax').textContent = `(ahora ${rc.drop_max_pct}%)`;
   q('rtCurTp').textContent = `(ahora ${rc.tp_pct > 0 ? '+' + rc.tp_pct + '%' : 'apagado'})`;
   q('rtCurSl').textContent = `(ahora ${rc.sl_pct > 0 ? '−' + rc.sl_pct + '%' : 'apagado'})`;
-  for (const zn of ['ratio', 'ratio_rev', 'ratio_nv', 'ratio_dir']) renderZone(zn, (r.zones || {})[zn] || {}, zn === 'ratio' ? rc : zn === 'ratio_rev' ? rv : exitOf(d, zn), d);
+  for (const zn of ZONED) renderZone(zn, (r.zones || {})[zn] || {}, zn === 'ratio' ? rc : zn === 'ratio_rev' ? rv : exitOf(d, zn), d);
   const be = q('rtBtnExit');
   be.dataset.on = rc.ratio_exit ? '1' : '';
   be.textContent = rc.ratio_exit ? 'TP por ratio activo · desactivar' : 'TP por ratio desactivado · activar';
@@ -7889,7 +8226,7 @@ document.addEventListener('submit', async ev => {
   refresh();
 });
 
-for (const zn of ['ratio', 'ratio_rev', 'ratio_nv', 'ratio_dir']) q('zForm_' + zn).addEventListener('submit', async ev => {
+for (const zn of ZONED) q('zForm_' + zn).addEventListener('submit', async ev => {
   ev.preventDefault();
   const f = ev.target;
   if (await zonePost(zn, {limite_invertir: f.limite_invertir.value, limite_normal: f.limite_normal.value}, zoneMsg)) f.reset();
@@ -7913,6 +8250,12 @@ q('nvForm').addEventListener('submit', async ev => {
   const f = ev.target, body = {};
   for (const k of NVKEYS) if (f.elements[k].value !== '') body[k] = f.elements[k].value;
   if (await xPost('ratio_nv', body, r => nvText(r))) f.reset();
+});
+for (const n of PART) q('pForm_' + n).addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const f = ev.target, body = {};
+  for (const k of PARTKEYS) if (f.elements[k] && f.elements[k].value !== '') body[k] = f.elements[k].value;
+  if (await xPost(n, body, r => partText(r) + ' (también en las abiertas)')) f.reset();
 });
 q('dirForm').addEventListener('submit', async ev => {
   ev.preventDefault();

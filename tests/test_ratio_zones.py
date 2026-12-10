@@ -15,7 +15,7 @@ def _bot(tmp_path, monkeypatch, filtro=True, enviados=None, **zona):
     bot.rev_cfg.update(tp_pct=10.0, sl_pct=5.0, ratio_exit=True, revenge=False)
     for n in st.ZONE_ENGINES:
         bot.zone_cfg[n] = st.load_zone_cfg({"filtro_ratio_activo": filtro, **zona})
-    for n in (st.ENGINE_RATIO_TP, st.ENGINE_RATIO_REV, st.ENGINE_RATIO_NV, st.ENGINE_RATIO_DIR):
+    for n in (st.ENGINE_RATIO_TP, st.ENGINE_RATIO_REV, st.ENGINE_RATIO_NV, st.ENGINE_RATIO_DIR) + st.PARTIAL_ENGINES:
         bot.engines[n].paused = True                    # salvo que la prueba lo pida, solo el bot ratio TP/SL
     for e in bot.engines.values():
         e.blocked = {st.LONG: False, st.SHORT: False}
