@@ -389,14 +389,21 @@ IND_RSI_LEVEL = float(os.getenv("IND_RSI_LEVEL", "13"))       # SHORT: RSI < 13 
 IND_VWAP_K = float(os.getenv("IND_VWAP_K", "2.5"))
 # Velas del RSI/VWAP: se piden por REST a otros exchanges, en este orden (el primero que tenga el
 # par); Binance solo como último recurso, para no gastar su REST (solo el ratio lo usa).
-IND_EXCHANGES = [x.strip().lower() for x in os.getenv("IND_EXCHANGES", "bybit,kucoin,coinbase,mexc,binance").split(",")
-                 if x.strip().lower() in ("bybit", "kucoin", "coinbase", "mexc", "binance")] or ["binance"]
+# SOLO mercados de FUTUROS perpetuos USDT: Bybit linear, KuCoin futuros, MEXC contratos y Binance USDⓈ-M.
+# (Coinbase se quitó: es spot.)
+FUTURES_EXCHANGES = ("bybit", "kucoin", "mexc", "binance")
+IND_EXCHANGES = [x.strip().lower() for x in os.getenv("IND_EXCHANGES", "bybit,kucoin,mexc,binance").split(",")
+                 if x.strip().lower() in FUTURES_EXCHANGES] or ["binance"]
 ALT_URLS = {"bybit": os.getenv("BYBIT_URL", "https://api.bybit.com").rstrip("/"),
             "kucoin": os.getenv("KUCOIN_URL", "https://api-futures.kucoin.com").rstrip("/"),
-            "coinbase": os.getenv("COINBASE_URL", "https://api.exchange.coinbase.com").rstrip("/"),
             "mexc": os.getenv("MEXC_URL", "https://contract.mexc.com").rstrip("/")}
-ALT_MAX_ROWS = {"bybit": 1000, "kucoin": 500, "coinbase": 290, "mexc": 1000}     # velas por petición
-EX_LABEL = {"bybit": "Bybit", "kucoin": "KuCoin", "coinbase": "Coinbase", "mexc": "MEXC", "binance": "Binance"}
+ALT_MAX_ROWS = {"bybit": 1000, "kucoin": 500, "mexc": 1000}     # velas por petición
+EX_LABEL = {"bybit": "Bybit", "kucoin": "KuCoin", "mexc": "MEXC", "binance": "Binance"}
+# Señal de apertura en el historial: al abrir se guarda la variación del precio (5 m, 1 h, 4 h) y el RSI 1m
+# con UNA petición de velas 1m de futuros (Binance USDⓈ-M; si su REST está vetado, otro exchange de futuros).
+# Una sola por par aunque abran varios bots a la vez. Peso 2 (<500 velas), ~10 KB con gzip.
+ENTRY_SIGNAL_STATS = os.getenv("ENTRY_SIGNAL_STATS", "true").lower() in ("1", "true", "yes")
+ENTRY_SIGNAL_RETRY_S = 20.0        # un reintento si falla la primera petición
 # Velas de Binance (último recurso): en tramos de ≤499 (peso 2 cada uno; 1500 de golpe pesan 10).
 BINANCE_KLINES_CHUNK = max(1, min(499, int(os.getenv("BINANCE_KLINES_CHUNK", "499"))))
 # Peso usado por minuto que Binance devuelve en X-MBX-USED-WEIGHT-1M: al pasar este tope la ruta
@@ -764,6 +771,36 @@ def indicator_exit(ind: CandleIndicators, direction: str, cfg: dict) -> Optional
     return None
 
 
+def entry_signal_stats(rows: list, price: float, now_ms: float, rsi_period: int = 14) -> dict:
+    """Señal de apertura a partir de velas 1m de futuros [open_time, o, h, l, c, …] (de la más vieja a la
+    más nueva) y el precio de la señal: variación del precio en 5 m, 1 h y 4 h (%) y RSI de Wilder 1m
+    con la vela en curso cerrada provisionalmente a `price`. Lo que no se pueda calcular queda en None."""
+    closed: Dict[int, float] = {}
+    for r in rows:
+        try:
+            t, c = int(r[0]), float(r[4])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if c > 0 and t + 60_000 <= now_ms:
+            closed[t] = c
+    out: dict = {"senal_pct_5m": None, "senal_pct_1h": None, "senal_pct_4h": None, "senal_rsi": None}
+    if not closed or price <= 0:
+        return out
+    times = sorted(closed)
+    for key, mins in (("senal_pct_5m", 5), ("senal_pct_1h", 60), ("senal_pct_4h", 240)):
+        cut = now_ms - mins * 60_000                      # precio de hace `mins`: cierre de la última vela
+        ref = [t for t in times if t + 60_000 <= cut]     # cerrada antes de ese momento (≤ 1 min de error)
+        if ref and cut - (ref[-1] + 60_000) <= 120_000:
+            out[key] = round((price / closed[ref[-1]] - 1.0) * 100.0, 4)
+    ind = CandleIndicators(rsi_period)
+    for t in times:
+        ind.add(t, closed[t], closed[t], closed[t], 0.0)
+    ind.add(times[-1] + 60_000, price, price, price, 0.0)   # la vela en curso, al precio de la señal
+    if ind.rsi is not None:
+        out["senal_rsi"] = round(ind.rsi, 2)
+    return out
+
+
 def _decimals(step: float) -> int:
     text = f"{step:.12f}".rstrip("0")
     return len(text.split(".")[1]) if "." in text else 0
@@ -1077,6 +1114,13 @@ class Position:
     # ── Solo bot de funding ──
     funding_rate:  float = 0.0      # tasa de funding (%) vista al entrar
     funding_ts:    float = 0.0      # momento del cobro (s Unix, hora de Binance); 0 = no es de funding
+    # ── Señal que la abrió (para analizar qué señales funcionan). None = sin dato ──
+    senal_pct_24h: Optional[float] = None   # variación 24 h (%) con la que se decidió la entrada
+    senal_pct_5m:  Optional[float] = None   # variación del precio en 5 m, 1 h y 4 h (%) hasta la señal
+    senal_pct_1h:  Optional[float] = None
+    senal_pct_4h:  Optional[float] = None
+    senal_rsi:     Optional[float] = None   # RSI 1m (periodo del TP RSI/VWAP) al precio de la señal
+    senal_fuente:  str = ""                 # velas usadas: "Binance futuros" | "Bybit futuros"…
 
     def update(self, price: float) -> float:
         """Actualiza precio y excursiones. Llamar con el lock del bot tomado."""
@@ -1542,6 +1586,8 @@ class KlineBot:
         self._ind_src: Dict[str, str] = {}            # símbolo → exchange de sus velas (binance | bybit)
         self.rx_alt_bytes = 0                          # REST a otros exchanges (velas)
         self._alt_sym: Dict[Tuple[str, str], str] = {}        # (exchange, par) → nombre allí
+        # Señal de apertura (velas 1m de futuros): posiciones esperando sus datos, por par.
+        self._sig_wait: Dict[str, List[Position]] = {}
         self._alt_missing: Dict[Tuple[str, str], float] = {}  # (exchange, par) sin velas → cuándo se vio                # símbolos con carga REST programada o en curso
         self.ind_seeds = 0
         self.ind_hits = 0
@@ -2345,6 +2391,7 @@ class KlineBot:
         with self.lock:
             eng.positions[pos.trade_id] = pos
             eng.opened_count += 1
+        self._capture_entry_signal(pos)
         self._refresh_pos_syms()                            # suscribe el precio en vivo del par
         self.store.mark_dirty(True)
         decide_ms = (time.perf_counter() - t0) * 1000 if t0 else 0.0
@@ -3714,7 +3761,91 @@ class KlineBot:
             raise RuntimeError("respuesta de velas vacía")
         return [rows[k] for k in sorted(rows)]
 
-    # ── Velas de otros exchanges (Bybit, KuCoin futuros, Coinbase, MEXC futuros) ──
+    # ── Señal de apertura (para el historial / CSV) ───────────────────────────
+
+    def _capture_entry_signal(self, pos: Position, pct24: Optional[float] = None) -> None:
+        """Guarda en la posición la señal que la abrió: el 24 h ya (el de la decisión) y, en segundo plano,
+        la variación 5 m / 1 h / 4 h y el RSI 1m con una petición de velas de futuros por par (aunque abran
+        varios bots a la vez). Viaja con la posición (sobrevive a reinicios) y se escribe al cerrar."""
+        if pct24 is None:
+            t = self._tick.get(pos.symbol)
+            pct24 = t[0] if t else None
+        if pct24 is not None:
+            pos.senal_pct_24h = round(float(pct24), 4)
+        loop = self.loop
+        if not ENTRY_SIGNAL_STATS or pos.revenge or loop is None or not self.running:
+            return
+        first = pos.symbol not in self._sig_wait
+        self._sig_wait.setdefault(pos.symbol, []).append(pos)
+        if first:
+            if self._on_loop():
+                self._start_signal_fetch(pos.symbol, pos.signal_price or pos.entry_price, time.time())
+            else:
+                loop.call_soon_threadsafe(self._start_signal_fetch, pos.symbol,
+                                          pos.signal_price or pos.entry_price, time.time())
+
+    def _start_signal_fetch(self, sym: str, price: float, ts: float) -> None:
+        self._bg_tasks.add(t := self.loop.create_task(self._entry_signal_task(sym, price, ts)))
+        t.add_done_callback(self._bg_tasks.discard)
+
+    async def _entry_signal_task(self, sym: str, price: float, ts: float) -> None:
+        for attempt in range(2):
+            try:
+                rows, src = await asyncio.to_thread(self._fetch_signal_klines, sym)
+                break
+            except Exception as exc:
+                if attempt or not self.running:
+                    self._sig_wait.pop(sym, None)
+                    self.log(f"[señal] {sym}: sin velas para la señal de apertura ({exc}); queda sin 1h/4h/RSI")
+                    return
+                await asyncio.sleep(ENTRY_SIGNAL_RETRY_S)
+        self._apply_entry_signal(sym, entry_signal_stats(rows, price, ts * 1000, self.ind_cfg["rsi_period"]), src)
+
+    def _fetch_signal_klines(self, sym: str) -> Tuple[list, str]:
+        """Últimas velas 1m de FUTUROS (4 h + calentamiento del RSI): Binance USDⓈ-M en una sola petición
+        (peso 2); si su REST falla o está vetado, los otros exchanges de futuros de IND_EXCHANGES."""
+        n = min(499, max(242, 10 * self.ind_cfg["rsi_period"] + 2))
+        errors = []
+        try:
+            self._rest_times.append(time.time())        # cuenta en el presupuesto de REST del ratio
+            data = self._rest_get("/fapi/v1/klines", {"symbol": sym, "interval": "1m", "limit": n}, 10.0)
+            if isinstance(data, list) and data:
+                return data, "Binance futuros"
+            errors.append("Binance: respuesta vacía")
+        except Exception as exc:
+            errors.append(f"Binance: {exc}")
+        for ex in IND_EXCHANGES:
+            if ex == "binance":
+                continue
+            try:
+                return self._alt_klines(ex, sym, n), f"{EX_LABEL[ex]} futuros"
+            except Exception as exc:
+                errors.append(f"{EX_LABEL[ex]}: {exc}")
+        raise RuntimeError(" · ".join(errors))
+
+    def _apply_entry_signal(self, sym: str, stats: dict, src: str) -> None:
+        """Pone la señal en las posiciones que la esperaban; si alguna ya cerró, también en su fila del
+        historial (la misma que se guarda y sale en el CSV)."""
+        waiting = self._sig_wait.pop(sym, [])
+        if not waiting:
+            return
+        ids = {p.trade_id for p in waiting}
+        with self.lock:
+            for p in waiting:
+                for k, v in stats.items():
+                    setattr(p, k, v)
+                p.senal_fuente = src
+            for eng in self.engines.values():
+                for rec in eng.closed_trades[:50]:
+                    if rec.get("trade_id") in ids and not rec.get("senal_fuente"):
+                        rec.update(stats, senal_fuente=src)
+        self.store.mark_dirty(False)
+        fmt = lambda v: "—" if v is None else f"{v:+.2f}%"   # noqa: E731
+        self.log(f"[señal] {sym}: 5m {fmt(stats.get('senal_pct_5m'))} · 1h {fmt(stats.get('senal_pct_1h'))} · "
+                 f"4h {fmt(stats.get('senal_pct_4h'))} · RSI {stats.get('senal_rsi') if stats.get('senal_rsi') is not None else '—'} "
+                 f"({src}) → trade {', '.join(f'#{i}' for i in sorted(ids))}")
+
+    # ── Velas de otros exchanges (Bybit linear, KuCoin futuros, MEXC futuros) ──
 
     @staticmethod
     def _alt_candidates(ex: str, sym: str) -> List[str]:
@@ -3732,7 +3863,7 @@ class KlineBot:
             return [("XBT" if b == "BTC" else b) + "USDTM" for b in bases]
         if ex == "mexc":
             return [b + "_USDT" for b in bases]
-        return [f"{b}-USD" for b in bases] + [f"{b}-USDT" for b in bases]
+        raise LookupError(f"{ex}: no es un exchange de futuros")
 
     def _alt_http(self, url: str, timeout: float = 10.0):
         """GET a otro exchange por la IP directa (las proxies son solo para Binance)."""
@@ -3775,13 +3906,7 @@ class KlineBot:
                 out.append((int(ts) * 1000, float(c["open"][i]), float(c["high"][i]), float(c["low"][i]),
                             float(c["close"][i]), float(c["vol"][i])))
         else:
-            iso = lambda ms: datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            q = urlencode({"granularity": 60, "start": iso(start_ms), "end": iso(end_ms)})
-            d = self._alt_http(f"{base}/products/{symx}/candles?{q}")
-            if not isinstance(d, list):
-                raise LookupError(f"{(d or {}).get('message') if isinstance(d, dict) else d}")
-            for r in d:                                               # [inicio s, low, high, open, close, vol]
-                out.append((int(r[0]) * 1000, float(r[3]), float(r[2]), float(r[1]), float(r[4]), float(r[5])))
+            raise LookupError(f"{ex}: no es un exchange de futuros")
         return [[t, o, h, lo, c, v, t + 59_999] for t, o, h, lo, c, v in sorted(out) if start_ms <= t <= end_ms]
 
     def _alt_symbol(self, ex: str, sym: str) -> str:
@@ -3805,7 +3930,7 @@ class KlineBot:
 
     def _alt_klines(self, ex: str, sym: str, n: int) -> list:
         """Las últimas `n` velas 1m (incluida la en curso) de otro exchange, en tantas peticiones
-        como pida su máximo por petición (Bybit 1000, KuCoin 500, Coinbase 290, MEXC 1000)."""
+        como pida su máximo por petición (Bybit 1000, KuCoin 500, MEXC 1000)."""
         symx = self._alt_symbol(ex, sym)
         now_min = int(time.time() * 1000) // 60_000 * 60_000
         t, rows = now_min - (n - 1) * 60_000, {}
@@ -3893,7 +4018,7 @@ class KlineBot:
         if ind is None or t <= ind.last_open or self._ind_src.get(sym, "binance") != src:
             return
         if src != "binance" and t - ind.last_open <= 15 * 60_000:
-            # Coinbase no publica minutos sin operaciones: se rellenan planos (sin volumen).
+            # Minutos sin operaciones que el exchange no publica: se rellenan planos (sin volumen).
             for gap in range(ind.last_open + 60_000, t, 60_000):
                 ind.add(gap, ind.close, ind.close, ind.close, 0.0)
         if t > ind.last_open + 60_000:                 # faltan velas (reconexión): se recarga por REST
@@ -4048,6 +4173,7 @@ class KlineBot:
         with self.lock:
             eng.positions[pos.trade_id] = pos
             eng.opened_count += 1
+        self._capture_entry_signal(pos, pct24)
         self._refresh_pos_syms()                            # suscribe el precio en vivo del par
         self.store.mark_dirty(True)
         zona = f" [{pos.zona_ratio}{f': {side}' if pos.inverted else ''}]" if pos.zona_ratio else ""
@@ -5043,6 +5169,7 @@ class KlineBot:
             eng.positions[pos.trade_id] = pos
             eng.opened_count += 1
             eng._decide_ms.append((time.perf_counter() - t0) * 1000)
+        self._capture_entry_signal(pos)
         if pos.sent:                                # al executor YA, con el precio en vivo
             self.executor.send({
                 "action": "open", "trade_id": pos.trade_id, "symbol": sym, "direction": side,
@@ -5976,7 +6103,22 @@ TRADE_CSV_COLS = [
     "revenge", "rev_parent", "rev_tp_usd", "rev_sl_usd", "signal_price", "entry_src", "trigger_price", "close_src",
     "funding_rate", "funding_ts", "funding_usd",
     "zona_ratio", "direccion_senal", "tp_pct_aplicado", "sl_pct_aplicado",
+    # Señal que abrió la operación (todas con precios de futuros): ratio antes/en la entrada y su cambio
+    # (ratio) o el cuerpo de vela / funding (otros bots), 24 h de la decisión, precio 5 m/1 h/4 h y RSI 1m.
+    "senal_ratio_previo", "senal_ratio", "senal_cambio_pct", "senal_pct_24h", "senal_pct_5m", "senal_pct_1h",
+    "senal_pct_4h", "senal_rsi", "senal_fuente",
 ]
+# Columnas del CSV que repiten un campo con nombre propio, para leer la señal agrupada.
+TRADE_CSV_ALIASES = {"senal_ratio_previo": "ratio_trigger", "senal_ratio": "ratio_entry", "senal_cambio_pct": "signal_pct"}
+
+
+def _csv_cell(r: dict, col: str):
+    if col == "strategy":
+        return r.get(col, "close")
+    v = r.get(TRADE_CSV_ALIASES.get(col, col), "")
+    if col in ("senal_ratio_previo", "senal_ratio") and not v:
+        return ""                                     # sin ratio (bots de velas/funding)
+    return "" if v is None else v
 
 
 @app.get("/api/trades.csv")
@@ -5989,7 +6131,7 @@ def api_trades_csv():
     w = csv.writer(buf)
     w.writerow(TRADE_CSV_COLS)
     for r in reversed(rows):
-        w.writerow([r.get(c, "close" if c == "strategy" else "") for c in TRADE_CSV_COLS])
+        w.writerow([_csv_cell(r, c) for c in TRADE_CSV_COLS])
     name = request.args.get("engine") or "todos"
     resp = make_response(buf.getvalue())
     resp.headers["Content-Type"] = "text/csv; charset=utf-8"

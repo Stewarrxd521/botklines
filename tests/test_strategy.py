@@ -611,45 +611,40 @@ def _respuestas(ex, now_ms, start, end):
         return {"retCode": 0, "result": {"list": [[str(t), "1", "1.01", "0.99", "1", "10", "10"] for t in reversed(ts)]}}
     if ex == "kucoin":
         return {"code": "200000", "data": [[t, 1, 1.01, 0.99, 1, 10] for t in ts]}
-    return [[t // 1000, 0.99, 1.01, 1, 1, 10] for t in reversed(ts)]
+    secs = [t // 1000 for t in ts]                           # MEXC futuros: columnas, tiempo en segundos
+    return {"success": True, "data": {"time": secs, "open": [1] * len(ts), "high": [1.01] * len(ts),
+                                      "low": [0.99] * len(ts), "close": [1] * len(ts), "vol": [10] * len(ts)}}
 
 
 def test_velas_de_otros_exchanges_en_orden_y_binance_al_final(tmp_path, monkeypatch):
-    from urllib.parse import urlsplit, parse_qs
-    from datetime import datetime
     bot = _bot_sin_red(tmp_path, monkeypatch)
     rest_binance = []
     bot._rest_get = lambda *a, **k: rest_binance.append(a) or []
     pedidos = []
-    tiene = {"bybit": False, "kucoin": False, "coinbase": True, "mexc": False}
+    tiene = {"bybit": False, "kucoin": False, "mexc": True}
+    assert "coinbase" not in st.ALT_URLS and st.IND_EXCHANGES == ["bybit", "kucoin", "mexc", "binance"]
 
     def http(url, timeout=10.0):
-        u = urlsplit(url)
-        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        from urllib.parse import urlsplit, parse_qs
+        q = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
         ex = next(k for k, b in st.ALT_URLS.items() if url.startswith(b))
         pedidos.append(ex)
         if not tiene[ex]:
             raise LookupError("HTTP 404")
-        if ex == "coinbase":
-            assert u.path == "/products/A-USD/candles" and q["granularity"] == "60"
-            iso = lambda x: int(datetime.strptime(x, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=st.timezone.utc).timestamp() * 1000)
-            start, end = iso(q["start"]), iso(q["end"])
-            assert (end - start) // 60_000 + 1 <= 300
-        return _respuestas(ex, int(time.time() * 1000), start, end)
+        return _respuestas(ex, int(time.time() * 1000), int(q["start"]) * 1000, int(q["end"]) * 1000)
     bot._alt_http = http
     rows, ex = bot._fetch_seed_klines("AUSDT")
     n = st.klines_needed(int(time.time() * 1000), 14)
-    assert ex == "coinbase" and not rest_binance             # Binance no se toca si otro tiene el par
+    assert ex == "mexc" and not rest_binance                 # Binance no se toca si otro tiene el par
     assert len(rows) == n and rows[0][0] < rows[-1][0]
     assert pedidos[:2] == ["bybit", "kucoin"]                  # Bybit y KuCoin no lo tienen (un intento cada uno)
-    assert pedidos.count("coinbase") == 1 + -(-n // 290)       # prueba del nombre + páginas de 290
     # Ninguno lo tiene: Binance (REST) como último recurso.
-    tiene["coinbase"] = False
+    tiene["mexc"] = False
     bot._alt_missing.clear(); bot._alt_sym.clear()
     pedidos.clear()
     bot._rest_get = lambda *a, **k: rest_binance.append(a) or [[0, 1, 1, 1, 1, 1, 59_999]]
     rows, ex = bot._fetch_seed_klines("AUSDT")
-    assert pedidos.index("mexc") > pedidos.index("coinbase")  # MEXC justo antes de Binance
+    assert pedidos[-1] == "mexc"                             # MEXC justo antes de Binance
     assert ex == "binance" and len(rest_binance) == -(-n // 499)
 
 
@@ -722,13 +717,13 @@ def test_velas_de_otro_exchange_no_se_mezclan_y_rellenan_minutos_sin_operaciones
     _abierta_ratio(bot, st.ENGINE_RATIO_TP, 51)
     bot.set_ind_config(enabled={st.ENGINE_RATIO_TP: True})
     rows = [[i * 60_000, 1, 1, 1, 1, 1, i * 60_000 + 59_999] for i in range(1, 40)]
-    bot._ind_seeded("AUSDT", rows, "coinbase")
+    bot._ind_seeded("AUSDT", rows, "mexc")
     ind = bot._ind["AUSDT"]
     bot._ind_candle("AUSDT", 40 * 60_000, 1, 1, 1, 1)                  # del WS de Binance: se ignora
     assert ind.last_open == 39 * 60_000
-    bot._ind_candle("AUSDT", 42 * 60_000, 1.2, 1.1, 1.15, 3, "coinbase")  # sin velas en 40 y 41
+    bot._ind_candle("AUSDT", 42 * 60_000, 1.2, 1.1, 1.15, 3, "mexc")  # sin velas en 40 y 41
     assert ind.last_open == 42 * 60_000 and ind.count == 42 and "AUSDT" in bot._ind
-    assert bot.ind_snapshot()["symbols"]["AUSDT"]["src"] == "coinbase"
+    assert bot.ind_snapshot()["symbols"]["AUSDT"]["src"] == "mexc"
 
 
 def test_el_tp_con_las_aperturas_se_enciende_y_apaga(tmp_path, monkeypatch):
@@ -972,3 +967,79 @@ def test_tp_del_bot_sin_llegar_al_tp_de_binance_cierra_al_momento(tmp_path, monk
     enviados.clear()
     assert bot._close(pos.trade_id, 0.88, "TP")
     assert [e["action"] for e in enviados if e.get("trade_id") == pos.trade_id] == ["close"]
+
+
+# ── Señal de apertura en el historial / CSV ──────────────────────────────────
+
+def _velas_1m(now_ms, n, precio_de):
+    """n velas 1m cerradas hasta el minuto en curso (+ la en curso), cierre = precio_de(minutos atrás)."""
+    cur = int(now_ms // 60_000 * 60_000)
+    rows = [[cur - i * 60_000, 0, 0, 0, precio_de(i), 1, cur - i * 60_000 + 59_999] for i in range(n, 0, -1)]
+    rows.append([cur, 0, 0, 0, precio_de(0), 1, cur + 59_999])          # en curso: no cuenta
+    return rows
+
+
+def test_entry_signal_stats_calcula_5m_1h_4h_y_rsi():
+    now_ms = 1_700_000_000_000 + 30_000                       # a mitad de minuto
+    # Precio que sube 0,1 por minuto: hace i minutos valía 100 - 0,1·i.
+    rows = _velas_1m(now_ms, 260, lambda i: 100.0 - 0.1 * i)
+    s = st.entry_signal_stats(rows, 100.0, now_ms, 14)
+    # La referencia de "hace 60 min" es el cierre de la última vela cerrada antes de ese momento.
+    assert s["senal_pct_1h"] == round((100.0 / (100.0 - 0.1 * 61) - 1) * 100, 4)
+    assert s["senal_pct_4h"] == round((100.0 / (100.0 - 0.1 * 241) - 1) * 100, 4)
+    assert s["senal_pct_5m"] > 0 and s["senal_rsi"] == 100.0  # solo subidas: RSI 100
+    # Sin historia suficiente: lo que no se puede calcular queda vacío.
+    corto = st.entry_signal_stats(_velas_1m(now_ms, 30, lambda i: 1.0 + (i % 2) * 0.01), 1.0, now_ms, 14)
+    assert corto["senal_pct_1h"] is None and corto["senal_pct_4h"] is None
+    assert corto["senal_pct_5m"] is not None and 0 < corto["senal_rsi"] < 100
+
+
+def test_la_senal_de_apertura_viaja_con_la_posicion_y_sale_en_el_csv(tmp_path, monkeypatch):
+    bot = _bot_sin_red(tmp_path, monkeypatch)
+    bot._tick["AUSDT"] = (23.5, 1.0, time.time())
+    pedidas = []
+
+    def rest(path, params=None, timeout=15.0):
+        pedidas.append((path, params))
+        return _velas_1m(time.time() * 1000, params["limit"] - 1, lambda i: 1.0 - 0.001 * i)
+    bot._rest_get = rest
+    lanzadas = []
+    bot.loop, bot.running = object(), True                    # loop "falso": la tarea se lanza a mano
+    bot._on_loop = lambda: True
+    bot._start_signal_fetch = lambda sym, px, ts: lanzadas.append((sym, px, ts))
+    # Abren los tres bots de ratio con la misma señal: UNA sola petición de velas para el par.
+    for name in st.RATIO_ENGINES:
+        bot._ratio_open(bot.engines[name], "AUSDT", st.SHORT, (0, 1.30), (int(time.time() * 1000), 1.0),
+                        -23.0, 23.5, 1.0, 1.0)
+    pos = [p for n in st.RATIO_ENGINES for p in bot.engines[n].positions.values()]
+    assert len(pos) == 3 and all(p.senal_pct_24h == 23.5 for p in pos)
+    assert len(lanzadas) == 1 and len(bot._sig_wait["AUSDT"]) == 3
+    # Una de ellas cierra antes de que lleguen las velas: su fila del historial también se completa.
+    bot._close(pos[0].trade_id, 1.0, "MANUAL")
+    sym, px, ts = lanzadas[0]
+    rows, src = bot._fetch_signal_klines(sym)
+    assert src == "Binance futuros" and pedidas[0][0] == "/fapi/v1/klines" and pedidas[0][1]["interval"] == "1m"
+    assert pedidas[0][1]["limit"] < 500                        # peso 2
+    bot._apply_entry_signal(sym, st.entry_signal_stats(rows, px, ts * 1000, 14), src)
+    assert "AUSDT" not in bot._sig_wait
+    assert pos[1].senal_pct_1h is not None and pos[1].senal_rsi == 100.0 and pos[1].senal_fuente == src
+    rec = next(r for e in bot.engines.values() for r in e.closed_trades if r["trade_id"] == pos[0].trade_id)
+    assert rec["senal_pct_4h"] is not None and rec["senal_fuente"] == "Binance futuros"
+    # Sobrevive a un reinicio: los campos son de la posición (se guardan con asdict).
+    assert st.Position(**st.asdict(pos[1])).senal_pct_1h == pos[1].senal_pct_1h
+    # CSV: la señal agrupada al final.
+    bot.store.peek_trades = lambda: []
+    monkeypatch.setattr(st, "bot", bot)
+    st.app.config["TESTING"] = True
+    body = st.app.test_client().get("/api/trades.csv").get_data(as_text=True)
+    head, fila = body.splitlines()[0].split(","), body.splitlines()[1].split(",")
+    d = dict(zip(head, fila))
+    assert d["senal_ratio_previo"] == "1.3" and d["senal_ratio"] == "1.0" and d["senal_cambio_pct"] == "-23.0"
+    assert d["senal_pct_24h"] == "23.5" and d["senal_fuente"] == "Binance futuros" and d["senal_rsi"] == "100.0"
+
+
+def test_senal_sin_binance_usa_otro_exchange_de_futuros(tmp_path, monkeypatch):
+    bot = _bot_sin_red(tmp_path, monkeypatch)                 # REST de Binance falla
+    bot._alt_klines = lambda ex, sym, n: [[0, 1, 1, 1, 1, 1, 59_999]] if ex == "kucoin" else (_ for _ in ()).throw(LookupError("no"))
+    rows, src = bot._fetch_signal_klines("AUSDT")
+    assert src == "KuCoin futuros"
